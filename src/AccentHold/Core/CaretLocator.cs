@@ -16,6 +16,10 @@ internal static class CaretLocator
     // Upper bound for the window-tree scan, so a huge web app never stalls the hold.
     private const int ScanBudgetMs = 400;
 
+    // Which child window last held the caret, for which foreground window.
+    private sealed record CaretWindow(nint Foreground, nint Window);
+    private static CaretWindow? _lastCaretWindow;
+
     // Shell experiences (Start menu, Search) render in a window band above anything an
     // application can reach, so a popup overlapping them would be invisible. Their window
     // rect is reported so the popup can be placed just outside it and stay visible.
@@ -111,16 +115,28 @@ internal static class CaretLocator
     }
 
     // Walks the foreground window's own windows looking for a live caret: the focused one
-    // first, then every descendant, then the top-level window itself. Bounded in time
-    // because a web app's tree can be large.
+    // first, then the window that answered last time for this app, then every descendant.
+    // Bounded in time because a web app's tree can be large.
     private static bool TryWindowTreeText(nint foreground, nint focusHwnd, ref Native.RECT rectPx)
     {
         var deadline = Environment.TickCount64 + ScanBudgetMs;
         if (TryWindowText(focusHwnd, ref rectPx)) return true;
+
+        // Scanning a whole web app tree is expensive; remembering which window held the
+        // caret keeps every later popup in the same app as cheap as the first one.
+        var cached = Volatile.Read(ref _lastCaretWindow);
+        if (cached is not null && cached.Foreground == foreground && cached.Window != focusHwnd
+            && TryWindowText(cached.Window, ref rectPx)) return true;
+
         foreach (var hwnd in Native.ChildWindows(foreground))
         {
             if (Environment.TickCount64 > deadline) return false;
-            if (hwnd != focusHwnd && TryWindowText(hwnd, ref rectPx)) return true;
+            if (hwnd == focusHwnd || hwnd == cached?.Window) continue;
+            if (TryWindowText(hwnd, ref rectPx))
+            {
+                Volatile.Write(ref _lastCaretWindow, new CaretWindow(foreground, hwnd));
+                return true;
+            }
         }
         return foreground != focusHwnd && TryWindowText(foreground, ref rectPx);
     }
@@ -327,20 +343,40 @@ internal static class CaretLocator
         return 0;
     }
 
+    // Turns a caret selection into an insertion point. An empty selection has no rectangle
+    // of its own, and some providers answer with the start of the whole block instead of
+    // the caret, so the trailing edge of the character just typed is measured first.
     private static bool TryRangeRect(TextPatternRange range, ref Native.RECT rectPx)
     {
+        if (TryEdgeOfNeighbourCharacter(range, before: true, ref rectPx)) return true;
+
         var rects = range.GetBoundingRectangles();
-        if (rects.Length == 0)
+        if (rects.Length > 0 && rects[^1].Height > 0)
         {
-            // Degenerate caret range: widen to the enclosing character to get a rect.
-            range = range.Clone();
-            range.ExpandToEnclosingUnit(TextUnit.Character);
-            rects = range.GetBoundingRectangles();
+            var r = rects[^1];
+            rectPx = new Native.RECT { Left = (int)r.Left, Top = (int)r.Top, Right = (int)r.Right, Bottom = (int)r.Bottom };
+            return true;
         }
-        if (rects.Length == 0) return false;
-        var r = rects[^1];
-        if (r.Height <= 0) return false;
-        rectPx = new Native.RECT { Left = (int)r.Left, Top = (int)r.Top, Right = (int)r.Right, Bottom = (int)r.Bottom };
-        return true;
+        // Start of the text: the following character's leading edge is the caret.
+        return TryEdgeOfNeighbourCharacter(range, before: false, ref rectPx);
+    }
+
+    private static bool TryEdgeOfNeighbourCharacter(TextPatternRange range, bool before, ref Native.RECT rectPx)
+    {
+        try
+        {
+            var probe = range.Clone();
+            var endpoint = before ? TextPatternRangeEndpoint.Start : TextPatternRangeEndpoint.End;
+            if (probe.MoveEndpointByUnit(endpoint, TextUnit.Character, before ? -1 : 1) == 0) return false;
+            var rects = probe.GetBoundingRectangles();
+            if (rects.Length == 0) return false;
+            // A wrapped line yields several rectangles; the caret sits on the one next to it.
+            var r = before ? rects[^1] : rects[0];
+            if (r.Height <= 0) return false;
+            var x = (int)(before ? r.Right : r.Left);
+            rectPx = new Native.RECT { Left = x, Top = (int)r.Top, Right = x + 1, Bottom = (int)r.Bottom };
+            return true;
+        }
+        catch { return false; }
     }
 }
