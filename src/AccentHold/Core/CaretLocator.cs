@@ -20,6 +20,10 @@ internal static class CaretLocator
     private sealed record CaretWindow(nint Foreground, nint Window);
     private static CaretWindow? _lastCaretWindow;
 
+    // The editor that answered last, so repeat popups skip the whole tree walk.
+    private sealed record CaretSource(nint Foreground, AutomationElement Element);
+    private static CaretSource? _cachedSource;
+
     // Shell experiences (Start menu, Search) render in a window band above anything an
     // application can reach, so a popup overlapping them would be invisible. Their window
     // rect is reported so the popup can be placed just outside it and stay visible.
@@ -120,6 +124,18 @@ internal static class CaretLocator
     private static bool TryWindowTreeText(nint foreground, nint focusHwnd, ref Native.RECT rectPx)
     {
         var deadline = Environment.TickCount64 + ScanBudgetMs;
+        // Asking the editor that answered last is a couple of milliseconds; walking a web
+        // app's tree again is a couple of hundred, so the cached one is always tried first.
+        var cachedEl = Volatile.Read(ref _cachedSource);
+        if (cachedEl is not null && cachedEl.Foreground == foreground)
+        {
+            Native.RECT cr = default;
+            if (TryCaretRect(cachedEl.Element, ref cr) && IsOnScreen(cr) && IsNearElement(cr, cachedEl.Element))
+            {
+                rectPx = cr;
+                return true;
+            }
+        }
         if (TryWindowText(focusHwnd, ref rectPx)) return true;
 
         // Scanning a whole web app tree is expensive; remembering which window held the
@@ -132,9 +148,10 @@ internal static class CaretLocator
         {
             if (Environment.TickCount64 > deadline) return false;
             if (hwnd == focusHwnd || hwnd == cached?.Window) continue;
-            if (TryWindowText(hwnd, ref rectPx))
+            if (TryWindowText(hwnd, ref rectPx, out var pickedEl))
             {
                 Volatile.Write(ref _lastCaretWindow, new CaretWindow(foreground, hwnd));
+                if (pickedEl is not null) Volatile.Write(ref _cachedSource, new CaretSource(foreground, pickedEl));
                 return true;
             }
         }
@@ -144,80 +161,81 @@ internal static class CaretLocator
     // Scans one window's documents and edits for a caret. A chat app's window holds many
     // of them (every history bubble is a document), so only carets that are actually on
     // screen count, and an editable one always wins over a read-only match.
-    private static bool TryWindowText(nint hwnd, ref Native.RECT rectPx)
+    private static bool TryWindowText(nint hwnd, ref Native.RECT rectPx) => TryWindowText(hwnd, ref rectPx, out _);
+
+    private static bool TryWindowText(nint hwnd, ref Native.RECT rectPx, out AutomationElement? picked)
     {
+        picked = null;
         if (hwnd == 0) return false;
         AutomationElement root;
         try { root = AutomationElement.FromHandle(hwnd); }
         catch { return false; }
         // Each stage is isolated: a provider that throws must never cost us the next one.
-        return TryFocusedCaret(root, ref rectPx) || TryRankedEditors(root, ref rectPx);
+        return TryFocusedCaret(root, ref rectPx, out picked) || TryRankedEditors(root, ref rectPx, out picked);
     }
 
     // The caret belongs to whatever holds keyboard focus in this window; in a chat app
     // that is the compose box, while every message bubble is a document of its own.
-    private static bool TryFocusedCaret(AutomationElement root, ref Native.RECT rectPx)
+    private static bool TryFocusedCaret(AutomationElement root, ref Native.RECT rectPx, out AutomationElement? picked)
     {
+        picked = null;
         try
         {
             var focused = root.FindFirst(TreeScope.Subtree,
                 new PropertyCondition(AutomationElement.HasKeyboardFocusProperty, true));
-            return focused is not null && TryCaretFromSelfOrAncestors(focused, ref rectPx);
+            return focused is not null && TryCaretFromSelfOrAncestors(focused, ref rectPx, out picked);
         }
         catch { return false; }
     }
 
     // Ranked so a chat app's compose box wins over its message bubbles: bubbles are
     // read-only and unfocusable, yet they are documents with a selection too.
-    private static bool TryRankedEditors(AutomationElement root, ref Native.RECT rectPx)
+    private static bool TryRankedEditors(AutomationElement root, ref Native.RECT rectPx, out AutomationElement? picked)
     {
+        picked = null;
         try
         {
             var editors = root.FindAll(TreeScope.Subtree, new OrCondition(
                 new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document),
                 new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit)));
-            Native.RECT focusable = default, other = default;
-            var haveFocusable = false;
-            var haveOther = false;
+            Native.RECT best = default;
+            var bestScore = 0;
             foreach (AutomationElement editor in editors)
             {
                 Native.RECT candidate = default;
                 if (!TryCaretRect(editor, ref candidate) || !IsOnScreen(candidate)) continue;
-                if (IsEditable(editor))
-                {
-                    rectPx = candidate;
-                    return true;
-                }
-                if (!haveFocusable && IsKeyboardFocusable(editor))
-                {
-                    focusable = candidate;
-                    haveFocusable = true;
-                }
-                else if (!haveOther)
-                {
-                    other = candidate;
-                    haveOther = true;
-                }
+                // A caret far from its own editor is stale: web apps keep hidden inputs
+                // around (a collapsed search box) that still answer with an old rectangle.
+                if (!IsNearElement(candidate, editor)) continue;
+                // The editor actually holding keyboard focus is the one being typed into;
+                // an editable control beats a read-only one, and any of them beats a panel.
+                var score = (HasKeyboardFocus(editor) ? 4 : 0) + (IsEditable(editor) ? 2 : 0) + (IsKeyboardFocusable(editor) ? 1 : 0);
+                if (score <= bestScore) continue;
+                best = candidate;
+                bestScore = score;
+                picked = editor;
             }
-            if (haveFocusable) { rectPx = focusable; return true; }
-            if (haveOther) { rectPx = other; return true; }
-            return false;
+            if (bestScore == 0) return false;
+            rectPx = best;
+            return true;
         }
         catch { return false; }
     }
 
     // A focused leaf rarely carries the text pattern itself; its editor ancestor does.
-    private static bool TryCaretFromSelfOrAncestors(AutomationElement element, ref Native.RECT rectPx)
+    private static bool TryCaretFromSelfOrAncestors(AutomationElement element, ref Native.RECT rectPx, out AutomationElement? picked)
     {
+        picked = null;
         try
         {
             var el = element;
             for (var depth = 0; el is not null && depth < 12; depth++)
             {
                 Native.RECT candidate = default;
-                if (TryCaretRect(el, ref candidate) && IsOnScreen(candidate))
+                if (TryCaretRect(el, ref candidate) && IsOnScreen(candidate) && IsNearElement(candidate, el))
                 {
                     rectPx = candidate;
+                    picked = el;
                     return true;
                 }
                 el = TreeWalker.ControlViewWalker.GetParent(el);
@@ -233,7 +251,12 @@ internal static class CaretLocator
         {
             if (!editor.TryGetCurrentPattern(TextPattern.Pattern, out var pattern) || pattern is not TextPattern tp) return false;
             var sel = tp.GetSelection();
-            return sel is { Length: > 0 } && TryRangeRect(sel[^1], ref rectPx);
+            if (sel is not { Length: > 0 }) return false;
+            var range = sel[^1];
+            // Holding a key means an empty selection. A range that spans text is not a
+            // caret: web apps expose whole panels as edits whose "selection" is everything.
+            if (range.CompareEndpoints(TextPatternRangeEndpoint.Start, range, TextPatternRangeEndpoint.End) != 0) return false;
+            return TryRangeRect(range, ref rectPx) && IsCaretShaped(rectPx);
         }
         catch { return false; }
     }
@@ -251,6 +274,36 @@ internal static class CaretLocator
     private static bool IsKeyboardFocusable(AutomationElement editor)
     {
         try { return editor.Current.IsKeyboardFocusable; }
+        catch { return false; }
+    }
+
+    // An insertion point is a thin bar one line tall, never a block of content.
+    private static bool IsCaretShaped(Native.RECT r)
+    {
+        var w = r.Right - r.Left;
+        var h = r.Bottom - r.Top;
+        return w >= 0 && w <= 8 && h >= 4 && h <= 200;
+    }
+
+    // The caret has to belong to the editor that reported it. The margin is generous:
+    // a caret legitimately overshoots its box by a line's padding, while a stale one
+    // (a hidden search field answering with an old position) is off by whole screens.
+    private static bool IsNearElement(Native.RECT caret, AutomationElement element)
+    {
+        try
+        {
+            var b = element.Current.BoundingRectangle;
+            if (b.IsEmpty || b.Width <= 0 || b.Height <= 0) return true;
+            const int slack = 48;
+            return caret.Left >= b.Left - slack && caret.Right <= b.Right + slack
+                && caret.Top >= b.Top - slack && caret.Bottom <= b.Bottom + slack;
+        }
+        catch { return true; }
+    }
+
+    private static bool HasKeyboardFocus(AutomationElement element)
+    {
+        try { return element.Current.HasKeyboardFocus; }
         catch { return false; }
     }
 
