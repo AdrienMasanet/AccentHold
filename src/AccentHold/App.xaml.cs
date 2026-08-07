@@ -38,9 +38,22 @@ public partial class App : Application
         _controller = new HoldController(Dispatcher, PopupFactory, _settings);
         _controller.Install();
         _tray = new TrayIcon(_controller, _settings, Shutdown);
+        Prewarm();
     }
 
     private AccentPopup PopupFactory() => _popup ??= new AccentPopup();
+
+    // Builds the popup window and initializes the accessibility stack while the machine is
+    // idle, so the very first hold costs no more than any later one.
+    private void Prewarm()
+    {
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle, () =>
+        {
+            new AccentTable(_settings!.Accents).TryGetVariants('e', out var variants);
+            PopupFactory().Prewarm(variants);
+            Task.Run(CaretLocator.Prime);
+        });
+    }
 
     // Visual smoke test: cycles the popup between two screen spots, with a hide in between,
     // to exercise the exact hide/reposition/reshow path used while typing.

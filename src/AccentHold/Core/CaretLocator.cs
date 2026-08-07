@@ -57,6 +57,18 @@ internal static class CaretLocator
         return TryWindowTreeText(foreground, focusHwnd, ref rectPx);
     }
 
+    // Runs the whole lookup once at startup: this is what pays the one-off cost of
+    // starting the UI Automation stack and jitting the path, not the user's first hold.
+    public static void Prime()
+    {
+        try
+        {
+            WarmUp();
+            TryLocate(out _, out _);
+        }
+        catch { }
+    }
+
     // Pre-touches UIA for the foreground app so Chromium-based apps have their
     // accessibility tree ready by the time the user holds a key.
     public static void WarmUp()
@@ -119,14 +131,38 @@ internal static class CaretLocator
     private static bool TryWindowText(nint hwnd, ref Native.RECT rectPx)
     {
         if (hwnd == 0) return false;
+        AutomationElement root;
+        try { root = AutomationElement.FromHandle(hwnd); }
+        catch { return false; }
+        // Each stage is isolated: a provider that throws must never cost us the next one.
+        return TryFocusedCaret(root, ref rectPx) || TryRankedEditors(root, ref rectPx);
+    }
+
+    // The caret belongs to whatever holds keyboard focus in this window; in a chat app
+    // that is the compose box, while every message bubble is a document of its own.
+    private static bool TryFocusedCaret(AutomationElement root, ref Native.RECT rectPx)
+    {
         try
         {
-            var root = AutomationElement.FromHandle(hwnd);
+            var focused = root.FindFirst(TreeScope.Subtree,
+                new PropertyCondition(AutomationElement.HasKeyboardFocusProperty, true));
+            return focused is not null && TryCaretFromSelfOrAncestors(focused, ref rectPx);
+        }
+        catch { return false; }
+    }
+
+    // Ranked so a chat app's compose box wins over its message bubbles: bubbles are
+    // read-only and unfocusable, yet they are documents with a selection too.
+    private static bool TryRankedEditors(AutomationElement root, ref Native.RECT rectPx)
+    {
+        try
+        {
             var editors = root.FindAll(TreeScope.Subtree, new OrCondition(
                 new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document),
                 new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit)));
-            Native.RECT readOnlyMatch = default;
-            var haveReadOnlyMatch = false;
+            Native.RECT focusable = default, other = default;
+            var haveFocusable = false;
+            var haveOther = false;
             foreach (AutomationElement editor in editors)
             {
                 Native.RECT candidate = default;
@@ -136,16 +172,43 @@ internal static class CaretLocator
                     rectPx = candidate;
                     return true;
                 }
-                if (!haveReadOnlyMatch)
+                if (!haveFocusable && IsKeyboardFocusable(editor))
                 {
-                    readOnlyMatch = candidate;
-                    haveReadOnlyMatch = true;
+                    focusable = candidate;
+                    haveFocusable = true;
+                }
+                else if (!haveOther)
+                {
+                    other = candidate;
+                    haveOther = true;
                 }
             }
-            if (haveReadOnlyMatch) rectPx = readOnlyMatch;
-            return haveReadOnlyMatch;
+            if (haveFocusable) { rectPx = focusable; return true; }
+            if (haveOther) { rectPx = other; return true; }
+            return false;
         }
         catch { return false; }
+    }
+
+    // A focused leaf rarely carries the text pattern itself; its editor ancestor does.
+    private static bool TryCaretFromSelfOrAncestors(AutomationElement element, ref Native.RECT rectPx)
+    {
+        try
+        {
+            var el = element;
+            for (var depth = 0; el is not null && depth < 12; depth++)
+            {
+                Native.RECT candidate = default;
+                if (TryCaretRect(el, ref candidate) && IsOnScreen(candidate))
+                {
+                    rectPx = candidate;
+                    return true;
+                }
+                el = TreeWalker.ControlViewWalker.GetParent(el);
+            }
+        }
+        catch { }
+        return false;
     }
 
     private static bool TryCaretRect(AutomationElement editor, ref Native.RECT rectPx)
@@ -166,6 +229,12 @@ internal static class CaretLocator
             return editor.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern)
                 && pattern is ValuePattern vp && !vp.Current.IsReadOnly;
         }
+        catch { return false; }
+    }
+
+    private static bool IsKeyboardFocusable(AutomationElement editor)
+    {
+        try { return editor.Current.IsKeyboardFocusable; }
         catch { return false; }
     }
 

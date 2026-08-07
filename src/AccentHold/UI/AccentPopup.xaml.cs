@@ -138,6 +138,17 @@ public partial class AccentPopup : Window
         FadeIn();
     }
 
+    // Lays the flyout out once, invisibly, so the first real popup costs nothing extra:
+    // the theme lookups, the item templates and the text measuring all happen here.
+    internal void Prewarm(IReadOnlyList<string> variants)
+    {
+        ApplyTheme();
+        for (var i = 0; i < variants.Count; i++) _options.Add(new OptionVm(variants[i], i));
+        UpdateLayout();
+        _options.Clear();
+        UpdateLayout();
+    }
+
     public void SetSelection(int index)
     {
         for (var i = 0; i < _options.Count; i++) _options[i].IsSelected = i == index;
