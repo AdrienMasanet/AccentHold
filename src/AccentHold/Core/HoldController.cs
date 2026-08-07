@@ -18,6 +18,10 @@ internal sealed class HoldController : IDisposable
     private readonly System.Threading.Timer _holdTimer;
     private nint _winEventHook;
 
+    // Chromium accessibility trees build asynchronously; keep looking while the key is held.
+    private const int LookupRetryMs = 150;
+    private const int MaxLookupAttempts = 8;
+
     private AccentTable _table;
     private State _state = State.Idle;
     private int _primeVk;
@@ -26,6 +30,8 @@ internal sealed class HoldController : IDisposable
     private readonly char[] _charBuf = new char[8];
     private int _selection = -1;
     private int _holdToken;
+    private int _lookupAttempts;
+    private long _lastWarmUpTicks;
     private readonly HashSet<int> _downKeys = [];
     private readonly HashSet<int> _swallowedDowns = [];
 
@@ -80,9 +86,18 @@ internal sealed class HoldController : IDisposable
             _primeVk = vk;
             _variants = variants;
             _selection = -1;
+            _lookupAttempts = 0;
             _state = State.Priming;
             _holdToken++;
             _holdTimer.Change(_settings.HoldDelayMs, System.Threading.Timeout.Infinite);
+            // Wake the foreground app's accessibility tree during the hold delay,
+            // at most once every few seconds while the user keeps typing.
+            var now = Environment.TickCount64;
+            if (now - _lastWarmUpTicks > 5000)
+            {
+                _lastWarmUpTicks = now;
+                Task.Run(CaretLocator.WarmUp);
+            }
         }
         return false;
     }
@@ -166,7 +181,12 @@ internal sealed class HoldController : IDisposable
         double scale;
         lock (_gate)
         {
-            if (_state != State.Priming || !_downKeys.Contains(_primeVk)) return;
+            if (_state is not (State.Priming or State.Pending)) return;
+            if (!_downKeys.Contains(_primeVk))
+            {
+                _state = State.Idle;
+                return;
+            }
             _state = State.Pending;
             token = _holdToken;
             variants = _variants;
@@ -180,6 +200,12 @@ internal sealed class HoldController : IDisposable
             if (_state != State.Pending || token != _holdToken) return;
             if (!found)
             {
+                // The tree may still be building (Chromium): retry while the key is held.
+                if (_downKeys.Contains(_primeVk) && ++_lookupAttempts < MaxLookupAttempts)
+                {
+                    _holdTimer.Change(LookupRetryMs, System.Threading.Timeout.Infinite);
+                    return;
+                }
                 _state = _downKeys.Contains(_primeVk) ? State.Suppressed : State.Idle;
                 return;
             }

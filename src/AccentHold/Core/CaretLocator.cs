@@ -13,6 +13,9 @@ internal static class CaretLocator
 {
     private static Guid _iidIAccessible = new("618736E0-3C3D-11CF-810C-00AA00389B71");
 
+    // Upper bound for the window-tree scan, so a huge web app never stalls the hold.
+    private const int ScanBudgetMs = 400;
+
     // Shell experiences (Start menu, Search) render in a window band above anything an
     // application can reach, so a popup overlapping them would be invisible. Their window
     // rect is reported so the popup can be placed just outside it and stay visible.
@@ -40,20 +43,18 @@ internal static class CaretLocator
     {
         rectPx = default;
         approximate = false;
-        if (Native.GetForegroundWindow() == 0) return false;
+        var foreground = Native.GetForegroundWindow();
+        if (foreground == 0) return false;
 
         // Fast path: a classic Win32 caret owned by the foreground thread.
-        if (TryThreadCaret(0, ref rectPx, out var focusHwnd, depth: 0)) return true;
+        if (TryThreadCaret(0, ref rectPx, out var focusHwnd, depth: 0) && IsOnScreen(rectPx)) return true;
         // UIA pass; touching the focused element also wakes Chromium's lazy accessibility.
-        if (TryUiAutomation(ref rectPx, ref approximate)) return true;
-        // WinUI-hosted web views (WhatsApp and friends) expose their text world under the
-        // focused Win32 window, disconnected from the UIA focus chain.
-        if (TryFocusWindowText(focusHwnd, ref rectPx)) return true;
-        // Chromium (browsers, WebView2 apps, Electron) builds its accessibility tree
-        // asynchronously after first contact; give it one beat and try again.
-        Thread.Sleep(90);
-        if (TryUiAutomation(ref rectPx, ref approximate)) return true;
-        return TryFocusWindowText(focusHwnd, ref rectPx);
+        if (TryUiAutomation(ref rectPx, ref approximate) && IsOnScreen(rectPx)) return true;
+        // WinUI/WebView2 hosts (WhatsApp and friends) keep the editable document outside
+        // the focus chain, often under a sibling window the focus never points at, so the
+        // whole window tree gets scanned. Chromium builds that tree asynchronously, hence
+        // the controller retrying while the key stays held.
+        return TryWindowTreeText(foreground, focusHwnd, ref rectPx);
     }
 
     // Pre-touches UIA for the foreground app so Chromium-based apps have their
@@ -97,26 +98,86 @@ internal static class CaretLocator
         return TryMsaaCaret(gui.hwndFocus != 0 ? gui.hwndFocus : Native.GetForegroundWindow(), ref rectPx);
     }
 
-    // A WinUI input-site or WebView2 window hides the web content's accessibility under
-    // its own HWND: ask the first document/edit there where its caret selection is.
-    private static bool TryFocusWindowText(nint hwnd, ref Native.RECT rectPx)
+    // Walks the foreground window's own windows looking for a live caret: the focused one
+    // first, then every descendant, then the top-level window itself. Bounded in time
+    // because a web app's tree can be large.
+    private static bool TryWindowTreeText(nint foreground, nint focusHwnd, ref Native.RECT rectPx)
+    {
+        var deadline = Environment.TickCount64 + ScanBudgetMs;
+        if (TryWindowText(focusHwnd, ref rectPx)) return true;
+        foreach (var hwnd in Native.ChildWindows(foreground))
+        {
+            if (Environment.TickCount64 > deadline) return false;
+            if (hwnd != focusHwnd && TryWindowText(hwnd, ref rectPx)) return true;
+        }
+        return foreground != focusHwnd && TryWindowText(foreground, ref rectPx);
+    }
+
+    // Scans one window's documents and edits for a caret. A chat app's window holds many
+    // of them (every history bubble is a document), so only carets that are actually on
+    // screen count, and an editable one always wins over a read-only match.
+    private static bool TryWindowText(nint hwnd, ref Native.RECT rectPx)
+    {
+        if (hwnd == 0) return false;
+        try
+        {
+            var root = AutomationElement.FromHandle(hwnd);
+            var editors = root.FindAll(TreeScope.Subtree, new OrCondition(
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document),
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit)));
+            Native.RECT readOnlyMatch = default;
+            var haveReadOnlyMatch = false;
+            foreach (AutomationElement editor in editors)
+            {
+                Native.RECT candidate = default;
+                if (!TryCaretRect(editor, ref candidate) || !IsOnScreen(candidate)) continue;
+                if (IsEditable(editor))
+                {
+                    rectPx = candidate;
+                    return true;
+                }
+                if (!haveReadOnlyMatch)
+                {
+                    readOnlyMatch = candidate;
+                    haveReadOnlyMatch = true;
+                }
+            }
+            if (haveReadOnlyMatch) rectPx = readOnlyMatch;
+            return haveReadOnlyMatch;
+        }
+        catch { return false; }
+    }
+
+    private static bool TryCaretRect(AutomationElement editor, ref Native.RECT rectPx)
     {
         try
         {
-            if (hwnd == 0) return false;
-            var root = AutomationElement.FromHandle(hwnd);
-            var editor = root.FindFirst(TreeScope.Subtree, new OrCondition(
-                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document),
-                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit)));
-            if (editor is null) return false;
-            if (editor.TryGetCurrentPattern(TextPattern.Pattern, out var pattern) && pattern is TextPattern tp)
-            {
-                var sel = tp.GetSelection();
-                if (sel is { Length: > 0 } && TryRangeRect(sel[^1], ref rectPx)) return true;
-            }
-            return false;
+            if (!editor.TryGetCurrentPattern(TextPattern.Pattern, out var pattern) || pattern is not TextPattern tp) return false;
+            var sel = tp.GetSelection();
+            return sel is { Length: > 0 } && TryRangeRect(sel[^1], ref rectPx);
         }
         catch { return false; }
+    }
+
+    private static bool IsEditable(AutomationElement editor)
+    {
+        try
+        {
+            return editor.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern)
+                && pattern is ValuePattern vp && !vp.Current.IsReadOnly;
+        }
+        catch { return false; }
+    }
+
+    // A caret outside every monitor belongs to scrolled-away content, not to what is typed.
+    private static bool IsOnScreen(Native.RECT r)
+    {
+        if (r.Bottom - r.Top <= 0) return false;
+        var left = Native.GetSystemMetrics(Native.SM_XVIRTUALSCREEN);
+        var top = Native.GetSystemMetrics(Native.SM_YVIRTUALSCREEN);
+        var right = left + Native.GetSystemMetrics(Native.SM_CXVIRTUALSCREEN);
+        var bottom = top + Native.GetSystemMetrics(Native.SM_CYVIRTUALSCREEN);
+        return r.Left < right && r.Right > left && r.Top < bottom && r.Bottom > top;
     }
 
     private static bool TryMsaaCaret(nint hwnd, ref Native.RECT rectPx)
@@ -142,10 +203,10 @@ internal static class CaretLocator
             if (focused is null) return false;
 
             // Web apps often focus a leaf node; the text pattern and the control type
-            // that identify an editor may sit a few ancestors up.
+            // that identify an editor may sit far up a deep DOM ancestor chain.
             AutomationElement? textControl = null;
             var el = focused;
-            for (var depth = 0; el is not null && depth < 6; depth++)
+            for (var depth = 0; el is not null && depth < 24; depth++)
             {
                 if (el.TryGetCurrentPattern(TextPattern.Pattern, out var pattern) && pattern is TextPattern tp)
                 {
@@ -186,7 +247,7 @@ internal static class CaretLocator
     {
         try
         {
-            for (var depth = 0; el is not null && depth < 8; depth++)
+            for (var depth = 0; el is not null && depth < 24; depth++)
             {
                 var h = el.Current.NativeWindowHandle;
                 if (h != 0) return h;

@@ -176,6 +176,27 @@ internal static class Native
     [DllImport("user32.dll")]
     public static extern bool GetWindowRect(nint hWnd, out RECT lpRect);
 
+    public delegate bool EnumWindowsProc(nint hWnd, nint lParam);
+
+    [DllImport("user32.dll")]
+    public static extern bool EnumChildWindows(nint hWndParent, EnumWindowsProc lpEnumFunc, nint lParam);
+
+    // Bounds of the whole desktop, all monitors included.
+    public const int SM_XVIRTUALSCREEN = 76;
+    public const int SM_YVIRTUALSCREEN = 77;
+    public const int SM_CXVIRTUALSCREEN = 78;
+    public const int SM_CYVIRTUALSCREEN = 79;
+
+    [DllImport("user32.dll")]
+    public static extern int GetSystemMetrics(int nIndex);
+
+    public static List<nint> ChildWindows(nint parent)
+    {
+        var list = new List<nint>();
+        if (parent != 0) EnumChildWindows(parent, (h, _) => { list.Add(h); return true; }, 0);
+        return list;
+    }
+
     public const uint TME_LEAVE = 0x2;
 
     [StructLayout(LayoutKind.Sequential)]
