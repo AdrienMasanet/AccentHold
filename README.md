@@ -92,6 +92,10 @@ dotnet run  --project src\AccentHold -- --demo       # show the menu for a quick
 powershell -File scripts\build-installer.ps1         # build the installer (needs Inno Setup 6)
 ```
 
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md).
+
 ## License
 
 [MIT](LICENSE).
