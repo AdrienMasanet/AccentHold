@@ -16,6 +16,9 @@ internal static class CaretLocator
     // Upper bound for the window-tree scan, so a huge web app never stalls the hold.
     private const int ScanBudgetMs = 400;
 
+    // Tallest control still treated as a text field rather than a document, in pixels.
+    private const int MaxFieldHeightPx = 200;
+
     // Which child window last held the caret, for which foreground window.
     private sealed record CaretWindow(nint Foreground, nint Window);
     private static CaretWindow? _lastCaretWindow;
@@ -59,14 +62,22 @@ internal static class CaretLocator
         if (!Native.GetWindowRect(foreground, out var frame)) return false;
 
         // Fast path: a classic Win32 caret owned by the foreground thread.
-        if (TryThreadCaret(0, ref rectPx, out var focusHwnd, depth: 0) && IsWithin(rectPx, frame)) return true;
+        if (TryThreadCaret(0, ref rectPx, out var focusHwnd, depth: 0) && IsUsable(rectPx, frame)) return true;
         // UIA pass; touching the focused element also wakes Chromium's lazy accessibility.
-        if (TryUiAutomation(ref rectPx, ref approximate) && IsWithin(rectPx, frame)) return true;
+        if (TryUiAutomation(ref rectPx, ref approximate) && IsUsable(rectPx, frame)) return true;
         // WinUI/WebView2 hosts (WhatsApp and friends) keep the editable document outside
         // the focus chain, often under a sibling window the focus never points at, so the
         // whole window tree gets scanned. Chromium builds that tree asynchronously, hence
         // the controller retrying while the key stays held.
         return TryWindowTreeText(foreground, focusHwnd, frame, ref rectPx);
+    }
+
+    // Dropped when the user switches windows: nothing remembered about the previous app
+    // stays valid, and window handles are recycled by Windows once a window closes.
+    public static void Forget()
+    {
+        Volatile.Write(ref _cachedSource, null);
+        Volatile.Write(ref _lastCaretWindow, null);
     }
 
     // Runs the whole lookup once at startup: this is what pays the one-off cost of
@@ -130,8 +141,11 @@ internal static class CaretLocator
         var deadline = Environment.TickCount64 + ScanBudgetMs;
         // Asking the editor that answered last is a couple of milliseconds; walking a web
         // app's tree again is a couple of hundred, so the cached one is always tried first.
+        // It is only reused while it still holds keyboard focus: that single check rules out
+        // an editor left over from a closed window (handles get recycled) and one the user
+        // has since left for another field.
         var cachedEl = Volatile.Read(ref _cachedSource);
-        if (cachedEl is not null && cachedEl.Foreground == foreground)
+        if (cachedEl is not null && cachedEl.Foreground == foreground && HasKeyboardFocus(cachedEl.Element))
         {
             Native.RECT cr = default;
             if (TryCaretRect(cachedEl.Element, ref cr) && IsWithin(cr, frame) && IsNearElement(cr, cachedEl.Element))
@@ -289,6 +303,12 @@ internal static class CaretLocator
         return w >= 0 && w <= 8 && h >= 4 && h <= 200;
     }
 
+    // Every path ends here: an anchor is only worth showing a menu at when it looks like
+    // a caret and sits in the window being typed into. Without both, a provider handing
+    // back a whole document's rectangle would park the menu in a corner of the screen.
+    private static bool IsUsable(Native.RECT caret, Native.RECT frame) =>
+        IsCaretShaped(caret) && IsWithin(caret, frame);
+
     // The caret has to belong to the editor that reported it. The margin is generous:
     // a caret legitimately overshoots its box by a line's padding, while a stale one
     // (a hidden search field answering with an old position) is off by whole screens.
@@ -372,11 +392,19 @@ internal static class CaretLocator
                 if (TryMsaaCaret(hwnd, ref rectPx)) return true;
             }
 
-            // Last resort: a recognizable text control's bounds, placed approximately.
+            // Last resort: anchor at the start of a focused text field whose caret stayed
+            // hidden. Only a field-sized control qualifies, since the bounds of a whole
+            // document say nothing about where the typing happens.
             if (textControl is null) return false;
             var b = textControl.Current.BoundingRectangle;
-            if (b.IsEmpty) return false;
-            rectPx = new Native.RECT { Left = (int)b.Left, Top = (int)b.Top, Right = (int)b.Right, Bottom = (int)b.Bottom };
+            if (b.IsEmpty || b.Height <= 0 || b.Height > MaxFieldHeightPx) return false;
+            rectPx = new Native.RECT
+            {
+                Left = (int)b.Left,
+                Top = (int)b.Top,
+                Right = (int)b.Left + 1,
+                Bottom = (int)b.Bottom,
+            };
             approximate = true;
             return true;
         }

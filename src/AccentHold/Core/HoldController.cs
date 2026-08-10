@@ -274,8 +274,10 @@ internal sealed class HoldController : IDisposable
             if (_state == State.Popup) Dismiss();
             else if (_state != State.Idle) CancelHold();
         }
-        // Wake the new app's accessibility tree early (Chromium builds it lazily),
-        // so the caret is findable by the time the user holds a key.
+        // Drop what was learned about the previous app, then wake the new one's
+        // accessibility tree early (Chromium builds it lazily) so the caret is
+        // findable by the time the user holds a key.
+        CaretLocator.Forget();
         Task.Run(CaretLocator.WarmUp);
     }
 
