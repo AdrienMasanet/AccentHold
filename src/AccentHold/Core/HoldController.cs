@@ -6,7 +6,7 @@ namespace AccentHold.Core;
 // Press-and-hold state machine; hook callbacks stay cheap, caret lookup runs on a worker, UI on the dispatcher.
 internal sealed class HoldController : IDisposable
 {
-    private enum State { Idle, Priming, Pending, Suppressed, Popup }
+    private enum State { Idle, Priming, Suppressed, Popup }
 
     private readonly object _gate = new();
     private readonly Dispatcher _dispatcher;
@@ -15,12 +15,14 @@ internal sealed class HoldController : IDisposable
     private readonly KeyboardHook _keyboard = new();
     private readonly MouseHook _mouse = new();
     private readonly Native.WinEventProc _winEventProc;
-    private readonly System.Threading.Timer _holdTimer;
     private nint _winEventHook;
 
-    // Chromium accessibility trees build asynchronously; keep looking while the key is held.
-    private const int LookupRetryMs = 150;
-    private const int MaxLookupAttempts = 8;
+    // Gap between attempts while the accessibility tree of a web app is still building.
+    private const int LookupRetryMs = 12;
+    // How long the search may run past the delay before the hold is abandoned.
+    private const int GraceMs = 400;
+    // Typing keeps the editor cached, so a hold never pays for the first lookup.
+    private const int ResolveAheadIntervalMs = 400;
 
     private AccentTable _table;
     private State _state = State.Idle;
@@ -30,8 +32,7 @@ internal sealed class HoldController : IDisposable
     private readonly char[] _charBuf = new char[8];
     private int _selection = -1;
     private int _holdToken;
-    private int _lookupAttempts;
-    private long _lastWarmUpTicks;
+    private long _lastResolveAheadTicks;
     private readonly HashSet<int> _downKeys = [];
     private readonly HashSet<int> _swallowedDowns = [];
 
@@ -44,7 +45,6 @@ internal sealed class HoldController : IDisposable
         _settings = settings;
         _table = new AccentTable(settings.Accents);
         _winEventProc = OnForegroundChanged;
-        _holdTimer = new System.Threading.Timer(OnHoldElapsed);
         settings.Changed += () => { lock (_gate) _table = new AccentTable(_settings.Accents); };
     }
 
@@ -70,7 +70,6 @@ internal sealed class HoldController : IDisposable
             {
                 State.Idle => HandleIdle(vk, isDown),
                 State.Priming => HandlePriming(vk, isDown),
-                State.Pending => HandlePending(vk, isDown),
                 State.Suppressed => HandleSuppressed(vk, isDown),
                 State.Popup => HandlePopup(vk, isDown, wasDown),
                 _ => false,
@@ -78,28 +77,38 @@ internal sealed class HoldController : IDisposable
         }
     }
 
-    // Idle: the first press of an accentable key types normally and arms the hold timer.
+    // Idle: the first press of an accentable key types normally and starts the hold, whose
+    // worker looks the caret up while the delay runs so the menu can appear right on time.
     private bool HandleIdle(int vk, bool isDown)
     {
-        if (isDown && TryGetCandidate(vk, out var variants))
+        if (!isDown) return false;
+        if (!TryGetCandidate(vk, out var variants))
         {
-            _primeVk = vk;
-            _variants = variants;
-            _selection = -1;
-            _lookupAttempts = 0;
-            _state = State.Priming;
-            _holdToken++;
-            _holdTimer.Change(_settings.HoldDelayMs, System.Threading.Timeout.Infinite);
-            // Wake the foreground app's accessibility tree during the hold delay,
-            // at most once every few seconds while the user keeps typing.
-            var now = Environment.TickCount64;
-            if (now - _lastWarmUpTicks > 5000)
-            {
-                _lastWarmUpTicks = now;
-                Task.Run(CaretLocator.WarmUp);
-            }
+            ResolveAhead();
+            return false;
         }
+        _primeVk = vk;
+        _variants = variants;
+        _selection = -1;
+        _state = State.Priming;
+        var token = ++_holdToken;
+        var startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+        var delayMs = _settings.HoldDelayMs;
+        var scale = _settings.Scale;
+        // A hold that fails must never take the app down with it: the worst outcome is
+        // simply no menu, and the next keystroke starts a fresh attempt.
+        Task.Run(() => { try { RunHold(token, startedAt, delayMs, variants, scale); } catch { } });
         return false;
+    }
+
+    // Ordinary typing keeps the foreground app's editor resolved and cached, so the first
+    // hold in an application costs no more than the ones after it.
+    private void ResolveAhead()
+    {
+        var now = Environment.TickCount64;
+        if (now - _lastResolveAheadTicks < ResolveAheadIntervalMs) return;
+        _lastResolveAheadTicks = now;
+        Task.Run(() => { try { CaretLocator.TryLocate(out _, out _, strict: true); } catch { } });
     }
 
     // Priming: swallow the held key's auto-repeats until the timer fires or the key is released.
@@ -108,14 +117,6 @@ internal sealed class HoldController : IDisposable
         if (isDown && vk == _primeVk) return true;
         if (isDown) { CancelHold(); return HandleIdle(vk, isDown); }
         if (vk == _primeVk) CancelHold();
-        return false;
-    }
-
-    // Pending: caret lookup in flight; keep swallowing repeats, let other keys cancel.
-    private bool HandlePending(int vk, bool isDown)
-    {
-        if (isDown && vk == _primeVk) return true;
-        if (isDown) { _holdToken++; _state = State.Idle; return HandleIdle(vk, isDown); }
         return false;
     }
 
@@ -169,50 +170,57 @@ internal sealed class HoldController : IDisposable
     private void CancelHold()
     {
         _holdToken++;
-        _holdTimer.Change(System.Threading.Timeout.Infinite, System.Threading.Timeout.Infinite);
         _state = State.Idle;
     }
 
-    // Timer thread: hold delay reached, look up the caret and decide whether to open the popup.
-    private void OnHoldElapsed(object? _)
+    // One worker per hold. It searches for the caret while the delay elapses, so the menu
+    // opens after exactly the configured delay instead of the delay plus a lookup.
+    private void RunHold(int token, long startedAt, int delayMs, string[] variants, double scale)
     {
-        int token;
-        string[] variants;
-        double scale;
-        lock (_gate)
+        using var clock = new PreciseClock();
+        var found = false;
+        Native.RECT rect = default;
+        var approximate = false;
+
+        // While there is time left, only a focused editor is trusted: a web app's
+        // accessibility tree is still filling in and would otherwise offer a stale field.
+        while (StillHolding(token) && clock.ElapsedMsSince(startedAt) < delayMs)
         {
-            if (_state is not (State.Priming or State.Pending)) return;
-            if (!_downKeys.Contains(_primeVk))
-            {
-                _state = State.Idle;
-                return;
-            }
-            _state = State.Pending;
-            token = _holdToken;
-            variants = _variants;
-            scale = _settings.Scale;
+            found = CaretLocator.TryLocate(out rect, out approximate, strict: true);
+            if (found) break;
+            Thread.Sleep(LookupRetryMs);
+        }
+        clock.WaitUntil(startedAt, delayMs);
+        if (!StillHolding(token)) return;
+
+        // Past the deadline the menu is already late, so anything plausible will do.
+        var graceEnd = delayMs + GraceMs;
+        while (!found && StillHolding(token) && clock.ElapsedMsSince(startedAt) < graceEnd)
+        {
+            found = CaretLocator.TryLocate(out rect, out approximate);
+            if (!found) Thread.Sleep(LookupRetryMs);
         }
 
-        var found = CaretLocator.TryLocate(out var rect, out var approximate);
         Native.RECT? avoid = CaretLocator.TryGetShellOverlayRect(out var overlayRect) ? overlayRect : null;
         lock (_gate)
         {
-            if (_state != State.Pending || token != _holdToken) return;
+            if (token != _holdToken || _state != State.Priming) return;
             if (!found)
             {
-                // The tree may still be building (Chromium): retry while the key is held.
-                if (_downKeys.Contains(_primeVk) && ++_lookupAttempts < MaxLookupAttempts)
-                {
-                    _holdTimer.Change(LookupRetryMs, System.Threading.Timeout.Infinite);
-                    return;
-                }
                 _state = _downKeys.Contains(_primeVk) ? State.Suppressed : State.Idle;
                 return;
             }
             _state = State.Popup;
             _swallowedDowns.Clear();
-            _dispatcher.BeginInvoke(() => _popup().ShowAt(rect, approximate, variants, scale, avoid, OnOptionClicked));
+            var r = rect;
+            var approx = approximate;
+            _dispatcher.BeginInvoke(() => _popup().ShowAt(r, approx, variants, scale, avoid, OnOptionClicked));
         }
+    }
+
+    private bool StillHolding(int token)
+    {
+        lock (_gate) return token == _holdToken && _state == State.Priming && _downKeys.Contains(_primeVk);
     }
 
     private void MoveSelection(int delta)
@@ -254,7 +262,7 @@ internal sealed class HoldController : IDisposable
         {
             switch (_state)
             {
-                case State.Priming or State.Pending:
+                case State.Priming:
                     CancelHold();
                     break;
                 case State.Popup:
@@ -322,7 +330,6 @@ internal sealed class HoldController : IDisposable
     {
         _keyboard.Dispose();
         _mouse.Dispose();
-        _holdTimer.Dispose();
         if (_winEventHook != 0)
         {
             Native.UnhookWinEvent(_winEventHook);

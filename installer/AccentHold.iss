@@ -5,7 +5,7 @@
 ; Build with scripts\build-installer.ps1, which passes AppVersion and PublishDir.
 
 #ifndef AppVersion
-  #define AppVersion "1.0.7"
+  #define AppVersion "1.0.8"
 #endif
 #ifndef PublishDir
   #define PublishDir "..\out\publish"

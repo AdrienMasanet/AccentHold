@@ -19,6 +19,13 @@ internal static class CaretLocator
     // Tallest control still treated as a text field rather than a document, in pixels.
     private const int MaxFieldHeightPx = 200;
 
+    // Serialises lookups; a caller waits this long for its turn before giving up.
+    private static readonly object LookupGate = new();
+    private const int LookupWaitMs = 40;
+
+    [ThreadStatic]
+    private static bool _strict;
+
     // Which child window last held the caret, for which foreground window.
     private sealed record CaretWindow(nint Foreground, nint Window);
     private static CaretWindow? _lastCaretWindow;
@@ -50,10 +57,24 @@ internal static class CaretLocator
         catch { return false; }
     }
 
-    public static bool TryLocate(out Native.RECT rectPx, out bool approximate)
+    // strict: only trust an editor that holds keyboard focus. Used while there is still
+    // time to try again, so a half-built accessibility tree cannot make the menu latch
+    // onto the wrong field; the relaxed pass is the last resort before giving up.
+    public static bool TryLocate(out Native.RECT rectPx, out bool approximate, bool strict = false)
     {
         rectPx = default;
         approximate = false;
+        // One lookup at a time: accessibility calls cross process boundaries, and letting
+        // several run together turns a few milliseconds into a pile-up. A caller that finds
+        // the door closed simply tries again on its next turn.
+        if (!Monitor.TryEnter(LookupGate, LookupWaitMs)) return false;
+        try { return Locate(ref rectPx, ref approximate, strict); }
+        finally { Monitor.Exit(LookupGate); }
+    }
+
+    private static bool Locate(ref Native.RECT rectPx, ref bool approximate, bool strict)
+    {
+        _strict = strict;
         var foreground = Native.GetForegroundWindow();
         if (foreground == 0) return false;
 
@@ -227,7 +248,9 @@ internal static class CaretLocator
                 if (!IsNearElement(candidate, editor)) continue;
                 // The editor actually holding keyboard focus is the one being typed into;
                 // an editable control beats a read-only one, and any of them beats a panel.
-                var score = (HasKeyboardFocus(editor) ? 4 : 0) + (IsEditable(editor) ? 2 : 0) + (IsKeyboardFocusable(editor) ? 1 : 0);
+                var focused = HasKeyboardFocus(editor);
+                if (_strict && !focused) continue;
+                var score = (focused ? 4 : 0) + (IsEditable(editor) ? 2 : 0) + (IsKeyboardFocusable(editor) ? 1 : 0);
                 if (score <= bestScore) continue;
                 best = candidate;
                 bestScore = score;
