@@ -354,6 +354,8 @@ internal static class CaretLocator
             if (hwnd == 0) return false;
             Native.AccessibleObjectFromWindow(hwnd, Native.OBJID_CARET, ref _iidIAccessible, out var obj);
             if (obj is not IAccessible acc) return false;
+            // Chromium keeps its caret object alive outside text fields, merely flagged invisible.
+            if (acc.get_accState(0) is int state && (state & Native.STATE_SYSTEM_INVISIBLE) != 0) return false;
             acc.accLocation(out var l, out var t, out var w, out var h, 0);
             if (h <= 0) return false;
             rectPx = new Native.RECT { Left = l, Top = t, Right = l + 1, Bottom = t + h };

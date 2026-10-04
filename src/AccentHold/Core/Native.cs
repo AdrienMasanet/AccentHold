@@ -218,6 +218,7 @@ internal static class Native
     public static extern bool TrackMouseEvent(ref TRACKMOUSEEVENT lpEventTrack);
 
     public const uint OBJID_CARET = 0xFFFFFFF8;
+    public const int STATE_SYSTEM_INVISIBLE = 0x8000;
 
     [DllImport("oleacc.dll")]
     public static extern int AccessibleObjectFromWindow(nint hwnd, uint dwObjectID, ref Guid riid,
