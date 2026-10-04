@@ -185,6 +185,8 @@ internal sealed class HoldController : IDisposable
             if (found) break;
             Thread.Sleep(LookupRetryMs);
         }
+        // The foreground cannot change during a hold, so the overlay check is paid before the deadline.
+        Native.RECT? avoid = CaretLocator.TryGetShellOverlayRect(out var overlayRect) ? overlayRect : null;
         clock.WaitUntil(startedAt, delayMs);
         if (!StillHolding(token)) return;
 
@@ -196,7 +198,6 @@ internal sealed class HoldController : IDisposable
             if (!found) Thread.Sleep(LookupRetryMs);
         }
 
-        Native.RECT? avoid = CaretLocator.TryGetShellOverlayRect(out var overlayRect) ? overlayRect : null;
         lock (_gate)
         {
             if (token != _holdToken || _state != State.Priming) return;
