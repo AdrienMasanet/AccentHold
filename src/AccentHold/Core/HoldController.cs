@@ -99,13 +99,13 @@ internal sealed class HoldController : IDisposable
         return false;
     }
 
-    // Ordinary typing keeps the editor resolved and cached, so the first hold in an app is as fast as the next.
+    // Ordinary typing keeps the editor resolved and cached; the lookup is only started, never awaited.
     private void ResolveAhead()
     {
         var now = Environment.TickCount64;
         if (now - _lastResolveAheadTicks < ResolveAheadIntervalMs) return;
         _lastResolveAheadTicks = now;
-        Task.Run(() => { try { CaretLocator.TryLocate(out _, out _, strict: true); } catch { } });
+        try { CaretLocator.TryLocate(out _, out _, strict: true, timeoutMs: 0); } catch { }
     }
 
     // Priming: swallow the held key's auto-repeats until the timer fires or the key is released.
@@ -176,12 +176,12 @@ internal sealed class HoldController : IDisposable
         using var clock = new PreciseClock();
         var found = false;
         Native.RECT rect = default;
-        var approximate = false;
+        var isField = false;
 
         // Before the deadline only a focused editor's caret counts, as a web app's tree may still offer a stale field.
         while (StillHolding(token) && clock.ElapsedMsSince(startedAt) < delayMs)
         {
-            found = CaretLocator.TryLocate(out rect, out approximate, strict: true);
+            found = CaretLocator.TryLocate(out rect, out isField, strict: true, MsLeft(clock, startedAt, delayMs), startedAt);
             if (found) break;
             Thread.Sleep(LookupRetryMs);
         }
@@ -192,7 +192,7 @@ internal sealed class HoldController : IDisposable
         var graceEnd = delayMs + GraceMs;
         while (!found && StillHolding(token) && clock.ElapsedMsSince(startedAt) < graceEnd)
         {
-            found = CaretLocator.TryLocate(out rect, out approximate);
+            found = CaretLocator.TryLocate(out rect, out isField, strict: false, MsLeft(clock, startedAt, graceEnd), startedAt);
             if (!found) Thread.Sleep(LookupRetryMs);
         }
 
@@ -208,10 +208,13 @@ internal sealed class HoldController : IDisposable
             _state = State.Popup;
             _swallowedDowns.Clear();
             var r = rect;
-            var approx = approximate;
+            var approx = isField;
             _dispatcher.BeginInvoke(() => _popup().ShowAt(r, approx, variants, scale, avoid, OnOptionClicked));
         }
     }
+
+    private static int MsLeft(PreciseClock clock, long startedAt, int endMs) =>
+        Math.Max(0, endMs - (int)clock.ElapsedMsSince(startedAt));
 
     private bool StillHolding(int token)
     {

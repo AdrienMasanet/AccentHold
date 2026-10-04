@@ -7,6 +7,9 @@ namespace AccentHold.Core;
 // Finds where text is being typed in the foreground app, in physical screen pixels.
 internal static class CaretLocator
 {
+    // An exact insertion point, or only the editable field around it when the app hides its caret.
+    private readonly record struct Anchor(Native.RECT Rect, bool IsField);
+
     private static Guid _iidIAccessible = new("618736E0-3C3D-11CF-810C-00AA00389B71");
 
     // Cap on the window-tree walk so a huge web app never stalls a hold.
@@ -15,9 +18,10 @@ internal static class CaretLocator
     // Tallest control still treated as a text field rather than a document, in pixels.
     private const int MaxFieldHeightPx = 200;
 
-    // Serialises lookups; a caller waits this long for its turn before giving up.
-    private static readonly object LookupGate = new();
-    private const int LookupWaitMs = 40;
+    // One lookup in flight per mode; callers share it, and a hung app only ever blocks its own lookup.
+    private static readonly object FlightGate = new();
+    private sealed record Flight(nint Window, long StartedAt, Task<Anchor?> Task);
+    private static Flight? _strictFlight, _relaxedFlight;
 
     [ThreadStatic]
     private static bool _strict;
@@ -51,32 +55,54 @@ internal static class CaretLocator
         catch { return false; }
     }
 
-    // strict trusts only what holds keyboard focus, relaxed also other editors' carets.
-    public static bool TryLocate(out Native.RECT rectPx, out bool approximate, bool strict = false)
+    // strict trusts only what holds keyboard focus, relaxed also other editors' carets; notBefore skips older shared lookups.
+    public static bool TryLocate(out Native.RECT rect, out bool isField, bool strict = false, int timeoutMs = 400, long notBefore = 0)
     {
-        rectPx = default;
-        approximate = false;
-        // One lookup at a time, since concurrent accessibility calls pile up; a caller finding it busy retries later.
-        if (!Monitor.TryEnter(LookupGate, LookupWaitMs)) return false;
-        try { return Locate(ref rectPx, ref approximate, strict); }
-        finally { Monitor.Exit(LookupGate); }
-    }
-
-    private static bool Locate(ref Native.RECT rectPx, ref bool approximate, bool strict)
-    {
-        _strict = strict;
+        rect = default;
+        isField = false;
         var foreground = Native.GetForegroundWindow();
         if (foreground == 0) return false;
 
-        // Whatever is typed into belongs to the window in front, so carets outside it are ignored.
-        if (!Native.GetWindowRect(foreground, out var frame)) return false;
+        Task<Anchor?> task;
+        lock (FlightGate)
+        {
+            var flight = strict ? _strictFlight : _relaxedFlight;
+            if (flight is not null && flight.Window == foreground && flight.StartedAt >= notBefore && !flight.Task.IsCompleted)
+                task = flight.Task;
+            else
+            {
+                task = Task.Run(() => Locate(foreground, strict));
+                flight = new Flight(foreground, System.Diagnostics.Stopwatch.GetTimestamp(), task);
+                if (strict) _strictFlight = flight;
+                else _relaxedFlight = flight;
+            }
+        }
 
-        // The system caret is authoritative; most native, WinForms, WPF, console and Firefox apps have one.
-        if (TryThreadCaret(0, ref rectPx, out var focusHwnd, depth: 0) && IsUsable(rectPx, frame)) return true;
-        // UIA text geometry from the focused element; touching it also wakes Chromium's lazy accessibility.
-        if (TryUiAutomation(ref rectPx, ref approximate) && IsUsable(rectPx, frame)) return true;
-        // WinUI/WebView2 hosts keep their editor outside the focus chain, under a sibling window.
-        return TryWindowTreeText(foreground, focusHwnd, frame, ref rectPx);
+        // A lookup that outlives the deadline keeps running alone; its result is simply not waited for.
+        if (!task.Wait(Math.Max(0, timeoutMs)) || task.Result is not { } anchor) return false;
+        rect = anchor.Rect;
+        isField = anchor.IsField;
+        return true;
+    }
+
+    private static Anchor? Locate(nint foreground, bool strict)
+    {
+        try
+        {
+            _strict = strict;
+            if (!Native.GetWindowRect(foreground, out var frame)) return null;
+            Native.RECT rect = default;
+            var isField = false;
+
+            // The system caret is authoritative; most native, WinForms, WPF, console and Firefox apps have one.
+            if (TryThreadCaret(0, ref rect, out var focusHwnd, depth: 0) && IsUsable(rect, frame)) return new(rect, false);
+            // UIA text geometry from the focused element; touching it also wakes Chromium's lazy accessibility.
+            if (TryUiAutomation(ref rect, ref isField) && IsUsable(rect, frame)) return new(rect, isField);
+            // WinUI/WebView2 hosts keep their editor outside the focus chain, under a sibling window.
+            if (TryWindowTreeText(foreground, focusHwnd, frame, ref rect)) return new(rect, false);
+            return null;
+        }
+        catch { return null; }
     }
 
     // Dropped on every window switch: nothing learned about the previous app stays valid, handles get recycled.
@@ -89,12 +115,8 @@ internal static class CaretLocator
     // Runs a full lookup at startup so the first hold does not pay for starting UI Automation.
     public static void Prime()
     {
-        try
-        {
-            WarmUp();
-            TryLocate(out _, out _);
-        }
-        catch { }
+        WarmUp();
+        TryLocate(out _, out _, timeoutMs: 3000);
     }
 
     // Touches the foreground app's accessibility tree early, since Chromium builds it lazily.
@@ -337,7 +359,7 @@ internal static class CaretLocator
     }
 
     // Caret from the focused element's text pattern, or through its real window on another thread or process.
-    private static bool TryUiAutomation(ref Native.RECT rectPx, ref bool approximate)
+    private static bool TryUiAutomation(ref Native.RECT rectPx, ref bool isField)
     {
         try
         {
@@ -381,7 +403,7 @@ internal static class CaretLocator
                 Right = (int)b.Left + 1,
                 Bottom = (int)b.Bottom,
             };
-            approximate = true;
+            isField = true;
             return true;
         }
         catch { return false; }
