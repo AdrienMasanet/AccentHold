@@ -18,6 +18,9 @@ internal static class CaretLocator
     // Tallest control still treated as a text field rather than a document, in pixels.
     private const int MaxFieldHeightPx = 200;
 
+    // Tallest plausible text line; anything taller is a block of content, not a caret.
+    private const double MaxLineDip = 100;
+
     // One lookup in flight per mode; callers share it, and a hung app only ever blocks its own lookup.
     private static readonly object FlightGate = new();
     private sealed record Flight(nint Window, long StartedAt, Task<Anchor?> Task);
@@ -95,9 +98,9 @@ internal static class CaretLocator
             var isField = false;
 
             // The system caret is authoritative; most native, WinForms, WPF, console and Firefox apps have one.
-            if (TryThreadCaret(0, ref rect, out var focusHwnd, depth: 0) && IsUsable(rect, frame)) return new(rect, false);
+            if (TryThreadCaret(0, ref rect, out var focusHwnd, depth: 0) && IsWithin(rect, frame)) return new(rect, false);
             // UIA text geometry from the focused element; touching it also wakes Chromium's lazy accessibility.
-            if (TryUiAutomation(ref rect, ref isField) && IsUsable(rect, frame)) return new(rect, isField);
+            if (TryUiAutomation(ref rect, ref isField) && IsWithin(rect, frame)) return new(rect, isField);
             // WinUI/WebView2 hosts keep their editor outside the focus chain, under a sibling window.
             if (TryWindowTreeText(foreground, focusHwnd, frame, ref rect)) return new(rect, false);
             return null;
@@ -139,16 +142,7 @@ internal static class CaretLocator
         var gui = new Native.GUITHREADINFO { cbSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf<Native.GUITHREADINFO>() };
         if (!Native.GetGUIThreadInfo(tid, ref gui)) return false;
         focusHwnd = gui.hwndFocus;
-        if (gui.hwndCaret != 0)
-        {
-            var rc = gui.rcCaret;
-            if (rc.Bottom - rc.Top > 0)
-            {
-                Native.MapWindowPoints(gui.hwndCaret, 0, ref rc, 2);
-                rectPx = rc;
-                return true;
-            }
-        }
+        if (gui.hwndCaret != 0 && TryScreenCaret(gui.hwndCaret, gui.rcCaret, ref rectPx)) return true;
         if (gui.hwndFocus != 0 && depth < 2)
         {
             var focusTid = Native.GetWindowThreadProcessId(gui.hwndFocus, 0);
@@ -156,6 +150,25 @@ internal static class CaretLocator
         }
         return TryMsaaCaret(gui.hwndFocus != 0 ? gui.hwndFocus : Native.GetForegroundWindow(), ref rectPx);
     }
+
+    // Converts a caret given in its window's client units to physical screen pixels, block carets included.
+    private static bool TryScreenCaret(nint hwnd, Native.RECT client, ref Native.RECT rectPx)
+    {
+        var h = client.Bottom - client.Top;
+        var w = client.Right - client.Left;
+        if (h <= 0 || w < 0 || w > 2 * h) return false;
+        var origin = new Native.POINT();
+        if (!Native.ClientToScreen(hwnd, ref origin)) return false;
+        // A DPI-unaware or system-aware window measures its client area in its own units, not ours.
+        var scale = MonitorDpi(Native.MonitorFromWindow(hwnd, Native.MONITOR_DEFAULTTONEAREST)) / Math.Max(1.0, Native.GetDpiForWindow(hwnd));
+        var left = origin.X + (int)Math.Round(client.Left * scale);
+        var top = origin.Y + (int)Math.Round(client.Top * scale);
+        rectPx = new Native.RECT { Left = left, Top = top, Right = left + 1, Bottom = top + (int)Math.Round(h * scale) };
+        return true;
+    }
+
+    private static double MonitorDpi(nint monitor) =>
+        Native.GetDpiForMonitor(monitor, 0, out var dpi, out _) == 0 && dpi > 0 ? dpi : 96.0;
 
     // Walks the foreground window's own windows for a live caret: cached editor, focus, last winner, then all.
     private static bool TryWindowTreeText(nint foreground, nint focusHwnd, Native.RECT frame, ref Native.RECT rectPx)
@@ -282,7 +295,7 @@ internal static class CaretLocator
             if (sel is not { Length: > 0 }) return false;
             var range = sel[^1];
             if (range.CompareEndpoints(TextPatternRangeEndpoint.Start, range, TextPatternRangeEndpoint.End) != 0) return false;
-            return TryRangeRect(range, ref rectPx) && IsCaretShaped(rectPx);
+            return TryRangeRect(range, ref rectPx);
         }
         catch { return false; }
     }
@@ -302,18 +315,6 @@ internal static class CaretLocator
         try { return editor.Current.IsKeyboardFocusable; }
         catch { return false; }
     }
-
-    // An insertion point is a thin bar one line tall, never a block of content.
-    private static bool IsCaretShaped(Native.RECT r)
-    {
-        var w = r.Right - r.Left;
-        var h = r.Bottom - r.Top;
-        return w >= 0 && w <= 8 && h >= 4 && h <= 200;
-    }
-
-    // Every anchor must look like a caret and sit in the window being typed into, never in a screen corner.
-    private static bool IsUsable(Native.RECT caret, Native.RECT frame) =>
-        IsCaretShaped(caret) && IsWithin(caret, frame);
 
     // A caret near its editor is live; one off by whole screens is a stale answer from a hidden input.
     private static bool IsNearElement(Native.RECT caret, AutomationElement element)
@@ -335,10 +336,13 @@ internal static class CaretLocator
         catch { return false; }
     }
 
-    // A caret belongs to the window it was reported from; anything outside is scrolled away or another app's.
+    // A caret must be one line tall and sit in the window being typed into, never another app or a whole document.
     private static bool IsWithin(Native.RECT caret, Native.RECT frame)
     {
-        if (caret.Bottom - caret.Top <= 0) return false;
+        var h = caret.Bottom - caret.Top;
+        var center = new Native.POINT { X = caret.Left, Y = (caret.Top + caret.Bottom) / 2 };
+        var maxLine = MaxLineDip * MonitorDpi(Native.MonitorFromPoint(center, Native.MONITOR_DEFAULTTONEAREST)) / 96.0;
+        if (h < 4 || h > maxLine || h > (frame.Bottom - frame.Top) / 2 || caret.Right - caret.Left > 8) return false;
         return caret.Left >= frame.Left && caret.Right <= frame.Right
             && caret.Top >= frame.Top && caret.Bottom <= frame.Bottom;
     }
@@ -352,7 +356,7 @@ internal static class CaretLocator
             if (obj is not IAccessible acc) return false;
             acc.accLocation(out var l, out var t, out var w, out var h, 0);
             if (h <= 0) return false;
-            rectPx = new Native.RECT { Left = l, Top = t, Right = l + Math.Max(w, 1), Bottom = t + h };
+            rectPx = new Native.RECT { Left = l, Top = t, Right = l + 1, Bottom = t + h };
             return true;
         }
         catch { return false; }
@@ -432,7 +436,7 @@ internal static class CaretLocator
         if (rects.Length > 0 && rects[^1].Height > 0)
         {
             var r = rects[^1];
-            rectPx = new Native.RECT { Left = (int)r.Left, Top = (int)r.Top, Right = (int)r.Right, Bottom = (int)r.Bottom };
+            rectPx = new Native.RECT { Left = (int)r.Left, Top = (int)r.Top, Right = (int)r.Left + 1, Bottom = (int)r.Bottom };
             return true;
         }
         return TryEdgeOfNeighbourCharacter(range, before: false, ref rectPx);
