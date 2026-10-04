@@ -178,11 +178,14 @@ internal sealed class HoldController : IDisposable
         Native.RECT rect = default;
         var isField = false;
 
-        // Before the deadline only a focused editor's caret counts, as a web app's tree may still offer a stale field.
+        // Before the deadline only the focus counts; an exact caret ends the search, a bare field is kept in case one shows up.
         while (StillHolding(token) && clock.ElapsedMsSince(startedAt) < delayMs)
         {
-            found = CaretLocator.TryLocate(out rect, out isField, strict: true, MsLeft(clock, startedAt, delayMs), startedAt);
-            if (found) break;
+            if (CaretLocator.TryLocate(out var r, out var onField, strict: true, MsLeft(clock, startedAt, delayMs), startedAt))
+            {
+                (found, rect, isField) = (true, r, onField);
+                if (!onField) break;
+            }
             Thread.Sleep(LookupRetryMs);
         }
         // The foreground cannot change during a hold, so the overlay check is paid before the deadline.
@@ -190,7 +193,7 @@ internal sealed class HoldController : IDisposable
         clock.WaitUntil(startedAt, delayMs);
         if (!StillHolding(token)) return;
 
-        // Past the deadline the menu is already late, so anything plausible will do.
+        // Past the deadline the menu is already late, so another editor's caret will do.
         var graceEnd = delayMs + GraceMs;
         while (!found && StillHolding(token) && clock.ElapsedMsSince(startedAt) < graceEnd)
         {

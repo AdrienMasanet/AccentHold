@@ -171,6 +171,9 @@ internal static class Native
     public static extern bool ClientToScreen(nint hWnd, ref POINT lpPoint);
 
     [DllImport("user32.dll")]
+    public static extern bool GetCursorPos(out POINT lpPoint);
+
+    [DllImport("user32.dll")]
     public static extern uint GetDpiForWindow(nint hwnd);
 
     [DllImport("user32.dll")]

@@ -15,8 +15,8 @@ internal static class CaretLocator
     // Cap on the window-tree walk so a huge web app never stalls a hold.
     private const int ScanBudgetMs = 400;
 
-    // Tallest control still treated as a text field rather than a document, in pixels.
-    private const int MaxFieldHeightPx = 200;
+    // Typical text line height, used to size anchors for fields that expose no caret.
+    private const double LineHeightDip = 22;
 
     // Tallest plausible text line; anything taller is a block of content, not a caret.
     private const double MaxLineDip = 100;
@@ -95,12 +95,13 @@ internal static class CaretLocator
             _strict = strict;
             if (!Native.GetWindowRect(foreground, out var frame)) return null;
             Native.RECT rect = default;
-            var isField = false;
 
             // The system caret is authoritative; most native, WinForms, WPF, console and Firefox apps have one.
             if (TryThreadCaret(0, ref rect, out var focusHwnd, depth: 0) && IsWithin(rect, frame)) return new(rect, false);
             // UIA text geometry from the focused element; touching it also wakes Chromium's lazy accessibility.
-            if (TryUiAutomation(ref rect, ref isField) && IsWithin(rect, frame)) return new(rect, isField);
+            if (TryUiAutomation(ref rect) && IsWithin(rect, frame)) return new(rect, false);
+            // The focus is an editable field hiding its caret: nothing elsewhere in the window can be more precise.
+            if (TryFocusedField(frame, ref rect)) return new(rect, true);
             // WinUI/WebView2 hosts keep their editor outside the focus chain, under a sibling window.
             if (TryWindowTreeText(foreground, focusHwnd, frame, ref rect)) return new(rect, false);
             return null;
@@ -300,6 +301,48 @@ internal static class CaretLocator
         catch { return false; }
     }
 
+    // Last resort for apps that keep their caret to themselves: anchor on the focused editable field.
+    private static bool TryFocusedField(Native.RECT frame, ref Native.RECT rectPx)
+    {
+        try
+        {
+            var el = AutomationElement.FocusedElement;
+            if (el is null || !IsEditableText(el)) return false;
+            var b = el.Current.BoundingRectangle;
+            if (b.IsEmpty || b.Width <= 0 || b.Height <= 0) return false;
+            var left = (int)Math.Max(b.Left, frame.Left);
+            var top = (int)Math.Max(b.Top, frame.Top);
+            var right = (int)Math.Min(b.Right, frame.Right);
+            var bottom = (int)Math.Min(b.Bottom, frame.Bottom);
+            if (right <= left || bottom <= top) return false;
+
+            var center = new Native.POINT { X = (left + right) / 2, Y = (top + bottom) / 2 };
+            var line = (int)Math.Round(LineHeightDip * MonitorDpi(Native.MonitorFromPoint(center, Native.MONITOR_DEFAULTTONEAREST)) / 96.0);
+            // A single-line field anchors at its start; in a tall editor the pointer usually marks the line in use.
+            if (bottom - top <= 3 * line) rectPx = new Native.RECT { Left = left, Top = top, Right = left + 1, Bottom = bottom };
+            else if (Native.GetCursorPos(out var p) && p.X >= left && p.X < right && p.Y >= top && p.Y < bottom)
+                rectPx = new Native.RECT { Left = p.X, Top = p.Y - line / 2, Right = p.X + 1, Bottom = p.Y + line / 2 };
+            else rectPx = new Native.RECT { Left = left + line / 2, Top = top + line / 2, Right = left + line / 2 + 1, Bottom = top + line / 2 + line };
+            return true;
+        }
+        catch { return false; }
+    }
+
+    // A text input as the touch keyboard sees one: an edit or text control that is writable and holds an insertion point.
+    private static bool IsEditableText(AutomationElement el)
+    {
+        try
+        {
+            var tp = el.TryGetCurrentPattern(TextPattern.Pattern, out var tpo) ? tpo as TextPattern : null;
+            var type = el.Current.ControlType;
+            if (tp is null && type != ControlType.Edit && type != ControlType.Document) return false;
+            if (el.TryGetCurrentPattern(ValuePattern.Pattern, out var vpo) && vpo is ValuePattern vp) return !vp.Current.IsReadOnly;
+            var sel = tp?.GetSelection();
+            return sel is { Length: > 0 } && sel[^1].GetAttributeValue(TextPattern.IsReadOnlyAttribute) is false;
+        }
+        catch { return false; }
+    }
+
     private static bool IsEditable(AutomationElement editor)
     {
         try
@@ -365,14 +408,12 @@ internal static class CaretLocator
     }
 
     // Caret from the focused element's text pattern, or through its real window on another thread or process.
-    private static bool TryUiAutomation(ref Native.RECT rectPx, ref bool isField)
+    private static bool TryUiAutomation(ref Native.RECT rectPx)
     {
         try
         {
             var focused = AutomationElement.FocusedElement;
             if (focused is null) return false;
-
-            AutomationElement? textControl = null;
             var el = focused;
             for (var depth = 0; el is not null && depth < 24; depth++)
             {
@@ -380,37 +421,13 @@ internal static class CaretLocator
                 {
                     var sel = tp.GetSelection();
                     if (sel is { Length: > 0 } && TryRangeRect(sel[^1], ref rectPx)) return true;
-                    textControl ??= el;
-                }
-                else if (textControl is null)
-                {
-                    var ct = el.Current.ControlType;
-                    if (ct == ControlType.Edit || ct == ControlType.Document) textControl = el;
                 }
                 el = TreeWalker.ControlViewWalker.GetParent(el);
             }
-
             var hwnd = NativeWindowOf(focused);
-            if (hwnd != 0)
-            {
-                var tid = Native.GetWindowThreadProcessId(hwnd, 0);
-                if (tid != 0 && TryThreadCaret(tid, ref rectPx, out _, depth: 1)) return true;
-                if (TryMsaaCaret(hwnd, ref rectPx)) return true;
-            }
-
-            // Last resort: the start of a focused field whose caret stays hidden, if field-sized rather than a document.
-            if (textControl is null) return false;
-            var b = textControl.Current.BoundingRectangle;
-            if (b.IsEmpty || b.Height <= 0 || b.Height > MaxFieldHeightPx) return false;
-            rectPx = new Native.RECT
-            {
-                Left = (int)b.Left,
-                Top = (int)b.Top,
-                Right = (int)b.Left + 1,
-                Bottom = (int)b.Bottom,
-            };
-            isField = true;
-            return true;
+            if (hwnd == 0) return false;
+            var tid = Native.GetWindowThreadProcessId(hwnd, 0);
+            return (tid != 0 && TryThreadCaret(tid, ref rectPx, out _, depth: 1)) || TryMsaaCaret(hwnd, ref rectPx);
         }
         catch { return false; }
     }

@@ -19,7 +19,7 @@ in a plain config file.
   apply the instant you save.
 - **Layout-aware** — the key is resolved from the active keyboard layout, so AZERTY, QWERTY, QWERTZ… all work.
 - **Smart placement** — the menu opens above the caret so it never hides what you type, and stays on screen at the edges.
-- **Stays out of the way** — it only appears when there is a real text caret, and never steals focus from the app you are typing in.
+- **Stays out of the way** — it only appears while you are typing in a text field, and never steals focus from the app you are typing in.
 - **Translucent Windows 11 look** — a clean, rounded, semi-transparent flyout that follows your light/dark theme and accent color.
 - **Runs in the background** — a tray icon, optional start-with-Windows, tiny footprint.
 
@@ -81,6 +81,10 @@ run elevated; it grants AccentHold no other special behavior.
   **administrator privileges** option enabled.
 - Windows keeps its own shell surfaces (Start menu, Search) above every application
   window, so over those the menu appears just outside the panel instead of at the caret.
+- A few editors draw their own caret without telling Windows where it is; there the menu
+  opens beside the text field instead of exactly at the caret. Software that exposes no
+  accessibility information at all (some games, custom-drawn interfaces) keeps the
+  normal key repeat.
 
 ## Build from source
 
