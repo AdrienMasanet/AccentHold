@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.1.1
+
+Holding a letter now opens the accent menu in far more applications, instead of
+just repeating the key.
+
+### Fixed
+
+- **Text fields that keep their caret to themselves get a menu too.** Some editors
+  draw their own caret and never tell Windows where it is. When the focused control
+  is a writable text field, by the same accessibility signals the touch keyboard
+  relies on, the menu now opens anchored to that field.
+- **One busy or frozen application no longer stops the menu everywhere.** Caret
+  lookups used to wait for each other, so a single unresponsive application made
+  every hold fail for several seconds. Each lookup now runs on its own with a
+  deadline.
+- **Older applications on high-DPI screens** (the ones Windows stretches because they
+  are not DPI-aware) get the menu at the caret instead of off to the side. Block
+  carets, as in overwrite mode, are accepted as well.
+- A browser-based application no longer gets a menu at the hidden caret it leaves
+  behind once the focus has moved out of a text field.
+
 ## 1.1.0
 
 Accent menus now work in applications built on web technology — WhatsApp,
