@@ -77,8 +77,7 @@ internal sealed class HoldController : IDisposable
         }
     }
 
-    // Idle: the first press of an accentable key types normally and starts the hold, whose
-    // worker looks the caret up while the delay runs so the menu can appear right on time.
+    // Idle: the first press of an accentable key types normally and starts the hold.
     private bool HandleIdle(int vk, bool isDown)
     {
         if (!isDown) return false;
@@ -95,14 +94,12 @@ internal sealed class HoldController : IDisposable
         var startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
         var delayMs = _settings.HoldDelayMs;
         var scale = _settings.Scale;
-        // A hold that fails must never take the app down with it: the worst outcome is
-        // simply no menu, and the next keystroke starts a fresh attempt.
+        // A failed hold must never take the app down: the worst outcome is no menu.
         Task.Run(() => { try { RunHold(token, startedAt, delayMs, variants, scale); } catch { } });
         return false;
     }
 
-    // Ordinary typing keeps the foreground app's editor resolved and cached, so the first
-    // hold in an application costs no more than the ones after it.
+    // Ordinary typing keeps the editor resolved and cached, so the first hold in an app is as fast as the next.
     private void ResolveAhead()
     {
         var now = Environment.TickCount64;
@@ -173,8 +170,7 @@ internal sealed class HoldController : IDisposable
         _state = State.Idle;
     }
 
-    // One worker per hold. It searches for the caret while the delay elapses, so the menu
-    // opens after exactly the configured delay instead of the delay plus a lookup.
+    // One worker per hold: it searches while the delay runs, so the menu opens right on time.
     private void RunHold(int token, long startedAt, int delayMs, string[] variants, double scale)
     {
         using var clock = new PreciseClock();
@@ -182,8 +178,7 @@ internal sealed class HoldController : IDisposable
         Native.RECT rect = default;
         var approximate = false;
 
-        // While there is time left, only a focused editor is trusted: a web app's
-        // accessibility tree is still filling in and would otherwise offer a stale field.
+        // Before the deadline only a focused editor's caret counts, as a web app's tree may still offer a stale field.
         while (StillHolding(token) && clock.ElapsedMsSince(startedAt) < delayMs)
         {
             found = CaretLocator.TryLocate(out rect, out approximate, strict: true);
@@ -235,8 +230,7 @@ internal sealed class HoldController : IDisposable
 
     private void Commit(int index)
     {
-        // Inject synchronously so the replacement lands before any keystroke the user
-        // types right after; deferring it could make the backspace eat the wrong char.
+        // Injected synchronously so the backspace lands before whatever the user types next.
         TextInjector.ReplaceLastChar(_variants[index]);
         _state = State.Idle;
         _dispatcher.BeginInvoke(() => _popup().HideNow());
@@ -282,15 +276,12 @@ internal sealed class HoldController : IDisposable
             if (_state == State.Popup) Dismiss();
             else if (_state != State.Idle) CancelHold();
         }
-        // Drop what was learned about the previous app, then wake the new one's
-        // accessibility tree early (Chromium builds it lazily) so the caret is
-        // findable by the time the user holds a key.
+        // Forget the previous app and wake the new one's lazily built accessibility tree before any hold.
         CaretLocator.Forget();
         Task.Run(CaretLocator.WarmUp);
     }
 
-    // Resolves what character the key would type on the foreground layout (shift and caps
-    // included, so shifted punctuation like '?' works), then looks it up in the table.
+    // The character the key types on the foreground layout, shift and caps included, looked up in the table.
     private bool TryGetCandidate(int vk, out string[] variants)
     {
         variants = [];
