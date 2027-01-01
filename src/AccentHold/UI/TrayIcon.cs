@@ -2,6 +2,7 @@ using System.Drawing;
 using System.Drawing.Text;
 using System.Windows.Forms;
 using AccentHold.Configuration;
+using AccentHold.Input;
 using Microsoft.Win32;
 using Windows.Win32;
 using Windows.Win32.UI.WindowsAndMessaging;
@@ -23,11 +24,19 @@ internal sealed class TrayIcon : IDisposable
         var enabled = new ToolStripMenuItem("Enabled") { Checked = true, CheckOnClick = true };
         enabled.CheckedChanged += (_, _) => enable(enabled.Checked);
         var startup = Item("Start with Windows", ToggleStartup);
+        var layouts = new ToolStripMenuItem("Keyboard layout");
 
         var menu = new ContextMenuStrip();
-        menu.Items.AddRange([enabled, startup, Item("Settings…", settings.OpenInEditor), Item("Reset settings…", Reset),
+        menu.Items.AddRange([enabled, startup, layouts, Item("Settings…", settings.OpenInEditor), Item("Reset settings…", Reset),
             new ToolStripSeparator(), Item("Quit", quit)]);
-        menu.Opening += (_, _) => startup.Checked = StartupManager.IsEnabled;
+        menu.Opening += (_, _) =>
+        {
+            startup.Checked = StartupManager.IsEnabled;
+            layouts.DropDownItems.Clear();
+            layouts.DropDownItems.AddRange([.. LayoutItems()]);
+        };
+        // The list is filled on opening, but a submenu needs an entry to be given its arrow.
+        layouts.DropDownItems.AddRange([.. LayoutItems()]);
 
         _icon = new NotifyIcon
         {
@@ -37,6 +46,15 @@ internal sealed class TrayIcon : IDisposable
             Visible = true,
         };
         SystemEvents.UserPreferenceChanged += OnPreferenceChanged;
+    }
+
+    private IEnumerable<ToolStripItem> LayoutItems()
+    {
+        var current = _settings.Current.Layout;
+        yield return Item($"Automatic ({KeyboardLayout.CurrentName()})", () => _settings.SetLayout(Preferences.AutomaticLayout), current is null);
+        yield return new ToolStripSeparator();
+        foreach (var layout in FixedLayout.All)
+            yield return Item(layout.Name, () => _settings.SetLayout(layout.Name.ToLowerInvariant()), layout == current);
     }
 
     // Whatever goes wrong with a file or a policy is worth telling the user, and nothing more.
@@ -60,7 +78,7 @@ internal sealed class TrayIcon : IDisposable
     private void Reset()
     {
         var choice = MessageBox.Show(
-            "Restore the default settings?\n\nYour current config.ini (delay, size, accent table) will be overwritten.",
+            "Restore the default settings?\n\nYour current config.ini (delay, size, layout, accent table) will be overwritten.",
             "AccentHold", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
         if (choice == DialogResult.Yes) _settings.Reset();
     }

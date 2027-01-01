@@ -35,6 +35,12 @@ internal sealed class SettingsFile : IDisposable
         _watcher.EnableRaisingEvents = true;
     }
 
+    public void SetLayout(string layout)
+    {
+        Write(Ini.Set(File.ReadAllText(_path), Preferences.General, Preferences.LayoutKey, layout));
+        Reload();
+    }
+
     public void Reset()
     {
         Write(Preferences.DefaultText());

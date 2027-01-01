@@ -38,4 +38,30 @@ internal sealed class IniTests
         Assert.AreEqual("=", line.Key);
         Assert.AreEqual("≠ ≈", line.Value);
     }
+
+    [TestMethod]
+    public void Setting_a_value_leaves_everything_else_alone()
+    {
+        const string text = "; mine\r\n[general]\r\nlayout = auto\r\nscale = 1.0\r\n\r\n[accents]\r\ne = é\r\n";
+
+        Assert.AreEqual(text.Replace("auto", "azerty"), Ini.Set(text, "general", "layout", "azerty"));
+    }
+
+    [TestMethod]
+    public void A_missing_key_joins_its_section()
+    {
+        const string text = "[general]\r\nscale = 1.0\r\n; end\r\n\r\n[accents]\r\ne = é\r\n";
+
+        Assert.AreEqual("[general]\r\nscale = 1.0\r\nlayout = azerty\r\n; end\r\n\r\n[accents]\r\ne = é\r\n",
+            Ini.Set(text, "general", "layout", "azerty"));
+    }
+
+    [TestMethod]
+    public void A_missing_section_is_added()
+    {
+        var ini = Ini.Parse(Ini.Set("[accents]\ne = é\n", "general", "layout", "azerty"));
+
+        Assert.AreEqual("azerty", ini.Get("general", "layout"));
+        Assert.AreEqual("é", ini.Get("accents", "e"));
+    }
 }

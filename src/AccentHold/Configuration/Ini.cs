@@ -21,6 +21,30 @@ internal sealed class Ini
         return ini;
     }
 
+    // The same text with one value changed, everything else kept as it was, comments included.
+    public static string Set(string text, string section, string key, string value)
+    {
+        var lines = text.Split('\n').ToList();
+        var current = "";
+        var insertAt = -1;
+        for (var i = 0; i < lines.Count; i++)
+        {
+            var line = lines[i].Trim();
+            if (IsHeader(line)) current = NameOf(line);
+            if (!current.Equals(section, StringComparison.OrdinalIgnoreCase) || IsComment(line)) continue;
+            if (TrySplit(line, out var found, out _) && found == key)
+            {
+                lines[i] = $"{key} = {value}{LineEnd(lines[i])}";
+                return string.Join('\n', lines);
+            }
+            insertAt = i + 1;
+        }
+        var entry = $"{key} = {value}{LineEnd(lines[0])}";
+        if (insertAt >= 0) lines.Insert(insertAt, entry);
+        else lines.InsertRange(0, [$"[{section}]{LineEnd(lines[0])}", entry, LineEnd(lines[0])]);
+        return string.Join('\n', lines);
+    }
+
     public IEnumerable<KeyValuePair<string, string>> Section(string section) =>
         _sections.TryGetValue(section, out var keys) ? keys : [];
 
@@ -53,4 +77,6 @@ internal sealed class Ini
         (key, value) = equals < 0 ? ("", "") : (line[..equals].Trim(), line[(equals + 1)..].Trim());
         return equals > 0;
     }
+
+    private static string LineEnd(string line) => line.EndsWith('\r') ? "\r" : "";
 }

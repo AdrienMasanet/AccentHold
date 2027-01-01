@@ -357,7 +357,7 @@ internal sealed class HoldControllerTests
         void IAccentMenu.Dismiss() => Menu = null;
         bool IAccentMenu.Covers(int x, int y) => x == MenuX;
 
-        char? IKeyboardState.CharacterOf(KeyEvent key) =>
+        char? IKeyboardState.CharacterOf(KeyEvent key, FixedLayout? imposed) =>
             key.Key is >= VIRTUAL_KEY.VK_A and <= VIRTUAL_KEY.VK_Z ? (char)('a' + (key.Key - VIRTUAL_KEY.VK_A)) : null;
     }
 }

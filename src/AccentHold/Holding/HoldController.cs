@@ -87,7 +87,7 @@ internal sealed class HoldController(
             finder.OnCaretJump();
             return false;
         }
-        if (keyboard.CharacterOf(key) is not { } letter) return false;
+        if (keyboard.CharacterOf(key, settings.Layout) is not { } letter) return false;
         var variants = settings.Accents.VariantsOf(letter);
         if (variants.Length == 0) return false;
 
