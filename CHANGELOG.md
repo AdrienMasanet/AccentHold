@@ -1,5 +1,44 @@
 # Changelog
 
+## 1.2.0
+
+The accent menu now opens in Google Docs, Sheets and Slides, and in other editors that
+draw their own text. The keyboard layout can also be chosen from the tray, AZERTY
+included.
+
+### Added
+
+- **Google Docs, Sheets and Slides.** These editors draw their own text cursor and never
+  tell Windows where it is. AccentHold now compares the window just before and just
+  after a letter is typed, sees where it landed, and opens the menu there. Nothing in
+  this is specific to Google: VLC and Blender, among others, work the same way. Both
+  pictures only exist in memory, for a fraction of a second; nothing is stored or sent.
+- **Keyboard layouts.** The tray menu shows the layout in use, whichever one is set in
+  Windows, and can impose QWERTY, AZERTY or QWERTZ instead. So can `layout` in
+  `config.ini`.
+- **The tenth variant has a key of its own:** `0`.
+- Keys sent by other tools, such as key remappers, open the menu like any others.
+
+### Fixed
+
+- **Letters completed by the application**, as in an address bar. Picking an accent only
+  took the suggestion away and left the plain letter in front of the accent; the letter
+  is now replaced.
+- **AccentHold no longer goes deaf until it is restarted.** Windows silently drops the
+  keyboard hook of an application it once judged too slow. The hook is now renewed
+  whenever another window comes to the front.
+- **Normal priority with the administrator option.** The scheduled task ran AccentHold
+  below the other applications, which could delay it on a busy computer.
+- **No invisible window left behind.** Once closed, the menu stayed where it had last
+  opened, unseen but in front of everything, for any tool that looks for windows to
+  find. It now waits away from the screen.
+
+### Changed
+
+- The installed application takes about 20 MB less.
+- The code is split into smaller parts, and automated tests replay pictures recorded in
+  real editors.
+
 ## 1.1.1
 
 Holding a letter now opens the accent menu in far more applications, instead of
