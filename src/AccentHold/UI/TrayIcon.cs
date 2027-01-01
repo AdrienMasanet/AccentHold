@@ -1,93 +1,94 @@
 using System.Drawing;
 using System.Drawing.Text;
-using System.Runtime.InteropServices;
 using System.Windows.Forms;
-using AccentHold.Core;
+using AccentHold.Configuration;
 using Microsoft.Win32;
+using Windows.Win32;
+using Windows.Win32.UI.WindowsAndMessaging;
 
 namespace AccentHold.UI;
 
-// Notification-area icon with the enable/startup/quit menu.
+// The icon in the notification area, with everything there is to set.
 internal sealed class TrayIcon : IDisposable
 {
+    private const int IconSize = 32;
+
+    private readonly SettingsFile _settings;
     private readonly NotifyIcon _icon;
 
-    public TrayIcon(HoldController controller, Settings settings, Action quit)
+    public TrayIcon(SettingsFile settings, Action<bool> enable, Action quit)
     {
+        _settings = settings;
+
         var enabled = new ToolStripMenuItem("Enabled") { Checked = true, CheckOnClick = true };
-        enabled.CheckedChanged += (_, _) => controller.Enabled = enabled.Checked;
-
-        var startup = new ToolStripMenuItem("Start with Windows") { Checked = StartupManager.IsEnabled(), CheckOnClick = true };
-        startup.CheckedChanged += (_, _) => StartupManager.SetEnabled(startup.Checked);
-
-        var settingsItem = new ToolStripMenuItem("Settings…");
-        settingsItem.Click += (_, _) => settings.OpenInEditor();
-
-        var resetItem = new ToolStripMenuItem("Reset settings…");
-        resetItem.Click += (_, _) =>
-        {
-            var choice = MessageBox.Show(
-                "Restore the default settings?\n\nYour current config.ini (delay, size, accent table) will be overwritten.",
-                "AccentHold", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
-            if (choice == DialogResult.Yes) settings.ResetToDefaults();
-        };
-
-        var quitItem = new ToolStripMenuItem("Quit");
-        quitItem.Click += (_, _) => quit();
+        enabled.CheckedChanged += (_, _) => enable(enabled.Checked);
+        var startup = Item("Start with Windows", ToggleStartup);
 
         var menu = new ContextMenuStrip();
-        menu.Items.Add(enabled);
-        menu.Items.Add(startup);
-        menu.Items.Add(settingsItem);
-        menu.Items.Add(resetItem);
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(quitItem);
+        menu.Items.AddRange([enabled, startup, Item("Settings…", settings.OpenInEditor), Item("Reset settings…", Reset),
+            new ToolStripSeparator(), Item("Quit", quit)]);
+        menu.Opening += (_, _) => startup.Checked = StartupManager.IsEnabled;
 
         _icon = new NotifyIcon
         {
             Text = "AccentHold — hold a letter to accent it",
             ContextMenuStrip = menu,
-            Icon = DrawIcon(),
+            Icon = Draw(),
             Visible = true,
         };
         SystemEvents.UserPreferenceChanged += OnPreferenceChanged;
     }
 
+    // Whatever goes wrong with a file or a policy is worth telling the user, and nothing more.
+    private static ToolStripMenuItem Item(string text, Action action, bool isChecked = false)
+    {
+        var item = new ToolStripMenuItem(text) { Checked = isChecked };
+        item.Click += (_, _) =>
+        {
+            try { action(); }
+            catch (Exception error)
+            {
+                ErrorLog.Write(error);
+                MessageBox.Show(error.Message, "AccentHold", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        };
+        return item;
+    }
+
+    private static void ToggleStartup() => StartupManager.IsEnabled = !StartupManager.IsEnabled;
+
+    private void Reset()
+    {
+        var choice = MessageBox.Show(
+            "Restore the default settings?\n\nYour current config.ini (delay, size, accent table) will be overwritten.",
+            "AccentHold", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+        if (choice == DialogResult.Yes) _settings.Reset();
+    }
+
+    // The taskbar may have turned light or dark.
     private void OnPreferenceChanged(object? sender, UserPreferenceChangedEventArgs e)
     {
         if (e.Category != UserPreferenceCategory.General) return;
-        var old = _icon.Icon;
-        _icon.Icon = DrawIcon();
-        old?.Dispose();
+        using var previous = _icon.Icon;
+        _icon.Icon = Draw();
     }
 
-    private static Icon DrawIcon()
+    private static Icon Draw()
     {
-        using var bmp = new Bitmap(32, 32);
-        using var g = Graphics.FromImage(bmp);
-        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-        g.Clear(Color.Transparent);
-        using var font = new Font("Segoe UI Semibold", 22f, System.Drawing.FontStyle.Regular, GraphicsUnit.Pixel);
-        var brush = IsTaskbarLight() ? Brushes.Black : Brushes.White;
-        var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-        g.DrawString("é", font, brush, new RectangleF(0, 0, 32, 32), fmt);
-        var handle = bmp.GetHicon();
-        try
-        {
-            using var tmp = Icon.FromHandle(handle);
-            return (Icon)tmp.Clone();
-        }
-        finally { DestroyIcon(handle); }
-    }
+        using var bitmap = new Bitmap(IconSize, IconSize);
+        using var graphics = Graphics.FromImage(bitmap);
+        using var font = new Font("Segoe UI Semibold", 22, GraphicsUnit.Pixel);
+        using var centred = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+        graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+        graphics.DrawString("é", font, Theme.IsTaskbarLight ? Brushes.Black : Brushes.White, new Rectangle(0, 0, IconSize, IconSize), centred);
 
-    private static bool IsTaskbarLight()
-    {
-        using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
-        return key?.GetValue("SystemUsesLightTheme") is int v && v == 1;
+        // The handle has to be freed by hand, so the icon kept is a copy.
+        var handle = (HICON)bitmap.GetHicon();
+        using var drawn = Icon.FromHandle(handle);
+        var icon = (Icon)drawn.Clone();
+        PInvoke.DestroyIcon(handle);
+        return icon;
     }
-
-    [DllImport("user32.dll")]
-    private static extern bool DestroyIcon(nint hIcon);
 
     public void Dispose()
     {

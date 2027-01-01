@@ -1,12 +1,10 @@
-namespace AccentHold.Core;
+namespace AccentHold.Accents;
 
-// Accent variants keyed by base character. The live table comes from config.ini; the
-// defaults are transcribed verbatim from the macOS press-and-hold tables, which is why
-// upper and lower case are stored separately: Apple's lists differ per case
-// (e.g. s = ß ş ș ś š but S = ẞ Ś Š Ş Ș, and i has ı where I has İ).
+// The variants offered for each character; upper and lower case differ in more than case, as on macOS.
 internal sealed class AccentTable
 {
-    public static readonly IReadOnlyDictionary<char, string[]> Defaults = new Dictionary<char, string[]>()
+    // The letters are transcribed verbatim from the macOS press-and-hold tables.
+    public static readonly IReadOnlyDictionary<char, string[]> Defaults = new Dictionary<char, string[]>
     {
         ['a'] = ["à", "á", "â", "ä", "ǎ", "æ", "ã", "å", "ā", "ă", "ą"],
         ['A'] = ["À", "Á", "Â", "Ä", "Ǎ", "Æ", "Ã", "Å", "Ā", "Ă", "Ą"],
@@ -44,7 +42,7 @@ internal sealed class AccentTable
         ['Y'] = ["Ý", "Ŷ", "Ÿ"],
         ['z'] = ["ź", "ž", "ż"],
         ['Z'] = ["Ź", "Ž", "Ż"],
-        // Extra sets in the spirit of the iOS keyboard, enabled out of the box.
+        // Extra sets in the spirit of the iOS keyboard.
         ['0'] = ["°"],
         ['-'] = ["–", "—", "•"],
         ['/'] = ["÷"],
@@ -56,25 +54,18 @@ internal sealed class AccentTable
         ['&'] = ["§"],
     };
 
-    private readonly Dictionary<char, string[]> _map;
+    private readonly IReadOnlyDictionary<char, string[]> _map;
 
-    public AccentTable(IReadOnlyDictionary<char, string[]>? map = null) =>
-        _map = new Dictionary<char, string[]>(map is { Count: > 0 } ? map : Defaults);
+    public AccentTable(IReadOnlyDictionary<char, string[]>? map = null) => _map = map is { Count: > 0 } ? map : Defaults;
 
-    // Exact entry first; an uppercase char without its own entry falls back to the
-    // lowercase one, uppercased (covers user-added lowercase-only custom lines).
-    public bool TryGetVariants(char typed, out string[] variants)
+    // A capital without a line of its own borrows the lowercase one, so custom lines need writing only once.
+    public string[] VariantsOf(char typed)
     {
-        if (_map.TryGetValue(typed, out variants!)) return true;
+        if (_map.TryGetValue(typed, out var variants)) return variants;
         var lower = char.ToLowerInvariant(typed);
-        if (typed != lower && _map.TryGetValue(lower, out var fromLower))
-        {
-            variants = Array.ConvertAll(fromLower, Upper);
-            return true;
-        }
-        return false;
+        return typed != lower && _map.TryGetValue(lower, out variants) ? Array.ConvertAll(variants, Capitalise) : [];
     }
 
-    // ToUpperInvariant would expand ß to SS; macOS shows the capital sharp s instead.
-    private static string Upper(string s) => s == "ß" ? "ẞ" : s.ToUpperInvariant();
+    // .NET leaves ß as it is, macOS offers the capital sharp s.
+    private static string Capitalise(string variant) => variant == "ß" ? "ẞ" : variant.ToUpperInvariant();
 }
