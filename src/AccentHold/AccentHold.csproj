@@ -14,7 +14,7 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <AssemblyName>AccentHold</AssemblyName>
     <RootNamespace>AccentHold</RootNamespace>
-    <Version>1.1.1</Version>
+    <Version>1.2.0</Version>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <!-- Compiled ahead of time, so that the first keys typed do not wait for the compiler. -->
     <PublishReadyToRun>true</PublishReadyToRun>
