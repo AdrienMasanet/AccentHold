@@ -1,14 +1,6 @@
-﻿; AccentHold installer (Inno Setup 6). Installs to Program Files, registers an uninstaller
-; in "Installed apps", and sets up run-at-logon via a scheduled task so it can optionally
-; run elevated (needed to send accents to apps that themselves run as administrator).
-;
-; Build with scripts\build-installer.ps1, which passes AppVersion and PublishDir.
-
+﻿; Installs AccentHold to Program Files and starts it at sign-in; built by scripts\build-installer.ps1, which defines AppVersion and PublishDir.
 #ifndef AppVersion
-  #define AppVersion "1.1.1"
-#endif
-#ifndef PublishDir
-  #define PublishDir "..\out\publish"
+  #error Build with scripts\build-installer.ps1
 #endif
 
 #define AppName "AccentHold"
@@ -51,90 +43,66 @@ Name: "startup"; Description: "Start {#AppName} automatically when I sign in"
 Name: "startup\admin"; Description: "Run with administrator privileges (recommended, so accents also work in apps running as admin)"
 
 [Registry]
-; Non-elevated startup goes through the Run key so it appears in Task Manager's Startup apps;
-; the elevated variant needs a scheduled task instead (created in code below).
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#AppName}"; \
-    ValueData: """{app}\{#AppExe}"""; Tasks: startup and not startup\admin; Flags: uninsdeletevalue
+; Shows in the startup apps of Windows; starting elevated takes a scheduled task instead, created below.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#AppName}"; ValueData: """{app}\{#AppExe}"""; Tasks: startup and not startup\admin; Flags: uninsdeletevalue
 
 [Code]
-const
-  TaskName = 'AccentHold';
-
-var
-  ErrorCode: Integer;
-
-// Runs a hidden command and waits for it; returns the process exit code (or -1).
-function Run(const FileName, Params: string): Integer;
+function Run(const Name, Params: string): Boolean;
 var
   Code: Integer;
 begin
-  if Exec(FileName, Params, '', SW_HIDE, ewWaitUntilTerminated, Code) then
-    Result := Code
-  else
-    Result := -1;
+  Result := Exec(ExpandConstant('{sys}\') + Name, Params, '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
 end;
 
 procedure KillRunning;
 begin
-  Run(ExpandConstant('{sys}\taskkill.exe'), '/IM {#AppExe} /F');
+  Run('taskkill.exe', '/IM {#AppExe} /F');
 end;
 
 procedure RemoveAutostart;
 begin
-  Run(ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN "' + TaskName + '" /F');
+  Run('schtasks.exe', '/Delete /TN "{#AppName}" /F');
   RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', '{#AppName}');
 end;
 
-// Registers an elevated logon task (interactive token, no stored password) that starts
-// the app at sign-in; used only for the admin option, then runs it for this session.
-procedure CreateElevatedLogonTask;
+// Registers a task that starts the application elevated at sign-in, without storing any password.
+function CreateLogonTask: Boolean;
 var
-  User, RunLevel, Xml, Path: string;
+  User, Xml, Path: string;
 begin
   User := GetEnv('USERDOMAIN') + '\' + GetEnv('USERNAME');
-  RunLevel := 'HighestAvailable';
-
+  StringChangeEx(User, '&', '&amp;', True);
+  // Every key typed goes through the application, so it runs at normal priority (4) and not at that of background tasks (7).
   Xml :=
-    '<?xml version="1.0" encoding="UTF-16"?>' + #13#10 +
-    '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">' + #13#10 +
-    '  <RegistrationInfo><Description>Starts AccentHold at logon.</Description></RegistrationInfo>' + #13#10 +
-    '  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>' + User + '</UserId></LogonTrigger></Triggers>' + #13#10 +
-    '  <Principals><Principal id="Author"><UserId>' + User + '</UserId>' +
-    '<LogonType>InteractiveToken</LogonType><RunLevel>' + RunLevel + '</RunLevel></Principal></Principals>' + #13#10 +
-    '  <Settings>' +
-    '<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>' +
-    '<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>' +
-    '<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>' +
-    '<AllowHardTerminate>true</AllowHardTerminate>' +
-    '<StartWhenAvailable>true</StartWhenAvailable>' +
-    '<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>' +
-    '<Priority>7</Priority></Settings>' + #13#10 +
-    '  <Actions Context="Author"><Exec><Command>' + ExpandConstant('{app}\{#AppExe}') + '</Command></Exec></Actions>' + #13#10 +
+    '<?xml version="1.0" encoding="UTF-16"?>' +
+    '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">' +
+    '<RegistrationInfo><Description>Starts {#AppName} at sign-in.</Description></RegistrationInfo>' +
+    '<Triggers><LogonTrigger><UserId>' + User + '</UserId></LogonTrigger></Triggers>' +
+    '<Principals><Principal id="Author"><UserId>' + User + '</UserId>' +
+    '<LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>' +
+    '<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>' +
+    '<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>' +
+    '<StartWhenAvailable>true</StartWhenAvailable><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>4</Priority></Settings>' +
+    '<Actions Context="Author"><Exec><Command>' + ExpandConstant('{app}\{#AppExe}') + '</Command></Exec></Actions>' +
     '</Task>';
-
-  Path := ExpandConstant('{tmp}\AccentHold-task.xml');
-  SaveStringToFile(Path, Xml, False);
-  Run(ExpandConstant('{sys}\schtasks.exe'), '/Create /TN "' + TaskName + '" /XML "' + Path + '" /F');
-  DeleteFile(Path);
-  Run(ExpandConstant('{sys}\schtasks.exe'), '/Run /TN "' + TaskName + '"');
+  Path := ExpandConstant('{tmp}\task.xml');
+  Result := SaveStringToFile(Path, Xml, False) and Run('schtasks.exe', '/Create /TN "{#AppName}" /XML "' + Path + '" /F');
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Code: Integer;
 begin
   if CurStep = ssInstall then
   begin
     KillRunning;
-    // Clear autostart from previous installs; the [Registry] entry re-creates the
-    // Run key afterwards when the non-elevated startup option is selected.
+    // The previous installation may have been set up differently.
     RemoveAutostart;
   end
   else if CurStep = ssPostInstall then
   begin
-    if WizardIsTaskSelected('startup\admin') then
-      CreateElevatedLogonTask
-    else
-      // Launch non-elevated for this session (the installer itself runs elevated).
-      ExecAsOriginalUser(ExpandConstant('{app}\{#AppExe}'), '', '', SW_SHOW, ewNoWait, ErrorCode);
+    if not (WizardIsTaskSelected('startup\admin') and CreateLogonTask and Run('schtasks.exe', '/Run /TN "{#AppName}"')) then
+      ExecAsOriginalUser(ExpandConstant('{app}\{#AppExe}'), '', '', SW_SHOW, ewNoWait, Code);
   end;
 end;
 
