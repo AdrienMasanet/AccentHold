@@ -1,5 +1,4 @@
-# Publishes AccentHold (self-contained, no runtime prerequisite) and builds the Inno Setup installer into out\.
-# Requires Inno Setup 6 (ISCC.exe); install with: winget install JRSoftware.InnoSetup
+# Tests and publishes AccentHold, then builds its installer into out\ with Inno Setup 6 (winget install JRSoftware.InnoSetup).
 $ErrorActionPreference = 'Stop'
 
 $repo = Split-Path -Parent $PSScriptRoot
@@ -18,7 +17,10 @@ if (-not $iscc) {
 }
 if (-not $iscc) { throw 'ISCC.exe not found. Install Inno Setup 6 (winget install JRSoftware.InnoSetup).' }
 
-# Folder publish on purpose: WPF is incompatible with single-file (native libs fail to load).
+& $dotnet test (Join-Path $repo 'tests\AccentHold.Tests')
+if ($LASTEXITCODE) { throw "dotnet test failed ($LASTEXITCODE)" }
+
+# A folder rather than a single file, from which WPF cannot load its native libraries.
 Remove-Item $publish -Recurse -Force -ErrorAction SilentlyContinue
 & $dotnet publish (Join-Path $repo 'src\AccentHold') -c Release -r win-x64 --self-contained true -o $publish
 if ($LASTEXITCODE) { throw "dotnet publish failed ($LASTEXITCODE)" }
